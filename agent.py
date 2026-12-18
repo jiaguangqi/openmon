@@ -1032,7 +1032,7 @@ def main():
             seen.add(nm)
             endpoints.append((nm, u.strip()))
         Handler.real_cluster = RealCluster(endpoints, push_store=push_store)
-        # 聚合端自身也作为一个节点推送（经本地 HTTP），这样集群墙里能看到 mgt
+        # 聚合端自身也作为一个节点推送（经本地 HTTP），这样集群墙里能看到管理节点自身
         s.start()
         PushAgent(s, "http://127.0.0.1:%d" % PORT).start()
     else:

@@ -116,7 +116,7 @@ footer .sw{width:14px;height:4px;display:inline-block;margin-right:5px;vertical-
   <span><i class="sw" style="background:#c000c0"></i>IB Send</span>
   <span><i class="sw" style="background:#009999"></i>IB Recv</span>
   <span><i class="sw" style="background:#d40000"></i>离线/异常</span>
-  <span style="margin-left:auto;color:#666f7a">悬停看节点大图 · 滚轮缩放 · 拖拽平移 · 双击适应 · 单击打开详情</span>
+  <span style="margin-left:auto;color:#666f7a">悬停看节点大图 · 滚轮翻页 · Ctrl+滚轮缩放 · 拖拽平移 · 双击节点进入详情 · 单击打开抽屉</span>
 </footer>
 
 <script>
@@ -130,6 +130,7 @@ const drawer = document.getElementById('drawer');
 
 let allNodes = [], viewNodes = [];
 let scale = 1, tx = 0, ty = 0, fitScale = 1, cols = 1;
+let userZoom = 1;   // 用户缩放倍率（相对“整个集群自适应窗口”的基准）
 let filter = 'all', sortKey = 'name', query = '';
 let dirty = true, paused = false;
 let hoverIdx = -1, hoverName = '', selectedName = null;
@@ -169,19 +170,33 @@ function applyFilter(resetView){
   updateSummary();
 }
 
+function contentHeight(){
+  const rows = Math.ceil(Math.max(1, viewNodes.length) / cols);
+  return rows * TH * scale;
+}
+function clampTy(){
+  const M = 10;
+  // 顶部不越过第一行，底部不越过最后一行（内容不足一屏时固定在顶部）
+  const minTy = Math.min(M, stage.clientHeight - M - contentHeight());
+  ty = Math.max(minTy, Math.min(M, ty));
+}
 function computeLayout(reset){
   const W = stage.clientWidth, H = stage.clientHeight;
   const n = Math.max(1, viewNodes.length);
   const M = 10;                      // 左上留白（CSS px）
   const BASE = 2.5;                  // 基准瓦片大小：128*2.5 = 320 CSS px 宽，始终左上角起排
-  // 每行列数：按窗口宽度能放下多少列（自适应窗口宽度）；节点很多时再增加列数，保证一屏可见
+  // 基准：整个集群自适应窗口（宽高都放得下）
   const byWidth = Math.max(1, Math.floor((W - 2*M) / (TW * BASE)));
   const sqrtCols = Math.max(1, Math.round(Math.sqrt(n * W / H * (TH / TW))));
-  cols = Math.min(n, Math.max(byWidth, sqrtCols));
-  const rows = Math.ceil(n / cols);
-  fitScale = Math.min(BASE, (W - 2*M) / (cols * TW), (H - 2*M) / (rows * TH));
-  if(reset || !isFinite(scale)) scale = fitScale;
-  if(reset){ tx = M; ty = M; }       // 永远从左上角开始，依次向右、换行向下
+  const baseCols = Math.min(n, Math.max(byWidth, sqrtCols));
+  const baseRows = Math.ceil(n / baseCols);
+  fitScale = Math.min(BASE, (W - 2*M) / (baseCols * TW), (H - 2*M) / (baseRows * TH));
+  if(!isFinite(userZoom)) userZoom = 1;
+  scale = fitScale * userZoom;
+  // 列数按缩放后的瓦片宽度重新自适应窗口宽度；行数变多时纵向滚动（滚轮翻页）
+  cols = Math.min(n, Math.max(1, Math.floor((W - 2*M) / (TW * scale))));
+  tx = M;                            // 始终左上角对齐，行优先向右、换行向下
+  if(reset) ty = M; else clampTy();
   dirty = true;
 }
 
@@ -482,11 +497,11 @@ function paintNode(g, n, x, y, w, h, opt){
 
 /* ---------------- 画面 ---------------- */
 function resize(){
-  const wasFit = !isFinite(scale) || Math.abs(scale - fitScale) < 1e-6;
   dpr = window.devicePixelRatio || 1;
   cw = stage.clientWidth; ch = stage.clientHeight;
   canvas.width = Math.round(cw * dpr); canvas.height = Math.round(ch * dpr);
-  computeLayout(wasFit);
+  // 窗口尺寸变化：保持用户缩放倍率，列数重新自适应窗口宽度
+  computeLayout(false);
   dirty = true;
 }
 
@@ -522,7 +537,7 @@ function draw(){
     }
   }
   // HUD
-  label(ctx, `${viewNodes.length} / ${allNodes.length} 节点 · 每行 ${cols} 个 · 缩放 ${(scale / fitScale).toFixed(1)}x`, 10*dpr, (ch - 8)*dpr, 11*dpr, 'rgba(90,100,110,.9)');
+  label(ctx, `${viewNodes.length} / ${allNodes.length} 节点 · 每行 ${cols} 个 · 缩放 ${userZoom.toFixed(1)}x`, 10*dpr, (ch - 8)*dpr, 11*dpr, 'rgba(90,100,110,.9)');
   document.getElementById('viewInfo').textContent = `${viewNodes.length}/${allNodes.length} · ${cols}列`;
 }
 
@@ -601,7 +616,7 @@ canvas.addEventListener('mousemove', e=>{
   if(drag){
     const dx = mx - drag.x, dy = my - drag.y;
     if(Math.abs(dx) + Math.abs(dy) > 3) drag.moved = true;
-    if(drag.moved){ tx = drag.tx + dx; ty = drag.ty + dy; dirty = true; hideHover(); }
+    if(drag.moved){ tx = 10; ty = drag.ty + dy; clampTy(); dirty = true; hideHover(); }
     return;
   }
   const idx = hitTest(mx, my);
@@ -628,30 +643,41 @@ window.addEventListener('mouseup', e=>{
     if(idx >= 0){ selectedName = viewNodes[idx].name; openDrawer(viewNodes[idx]); dirty = true; }
   }
 });
-canvas.addEventListener('dblclick', ()=>{ scale = fitScale; computeLayout(true); });
+canvas.addEventListener('dblclick', e=>{
+  const rect = canvas.getBoundingClientRect();
+  const idx = hitTest(e.clientX - rect.left, e.clientY - rect.top);
+  if(idx >= 0){ location.href = '/node?node=' + encodeURIComponent(viewNodes[idx].name); return; }
+  userZoom = 1; computeLayout(true);
+});
 canvas.addEventListener('wheel', e=>{
   e.preventDefault();
-  const rect = canvas.getBoundingClientRect();
-  const mx = e.clientX - rect.left, my = e.clientY - rect.top;
-  const factor = e.deltaY < 0 ? 1.15 : 1/1.15;
-  const ns = Math.max(fitScale * 0.5, Math.min(fitScale * 8, scale * factor));
-  scale = ns;
-  tx = 10; ty = 10;          // 缩放时始终左上角对齐，不随鼠标漂移
-  dirty = true;
-  const idx = hitTest(mx, my);
-  if(idx >= 0){ hoverIdx = idx; showHoverFor(idx, mx, my); }
-  else hideHover();
+  if(e.ctrlKey){
+    // Ctrl + 滚轮：缩放；列数随瓦片尺寸重排，所有节点自适应窗口宽度（变多行时纵向滚动）
+    const factor = e.deltaY < 0 ? 1.15 : 1/1.15;
+    userZoom = Math.max(0.5, Math.min(8, userZoom * factor));
+    computeLayout(false);
+    const rect = canvas.getBoundingClientRect();
+    const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+    const idx = hitTest(mx, my);
+    if(idx >= 0){ hoverIdx = idx; showHoverFor(idx, mx, my); }
+    else hideHover();
+  } else {
+    // 普通滚轮：上下翻页
+    const dy = e.deltaMode === 1 ? e.deltaY * 33 : (e.deltaMode === 2 ? e.deltaY * ch : e.deltaY);
+    ty -= dy;
+    clampTy();
+    hideHover();
+    dirty = true;
+  }
 }, {passive:false});
 
 function zoomBy(f){
-  const ns = Math.max(fitScale * 0.6, Math.min(fitScale * 8, scale * f));
-  scale = ns;
-  tx = 10; ty = 10;          // 缩放时始终左上角对齐
-  dirty = true;
+  userZoom = Math.max(0.5, Math.min(8, userZoom * f));
+  computeLayout(false);
 }
 document.getElementById('zoomIn').onclick = ()=> zoomBy(1.25);
 document.getElementById('zoomOut').onclick = ()=> zoomBy(1/1.25);
-document.getElementById('fitBtn').onclick = ()=>{ scale = fitScale; computeLayout(true); };
+document.getElementById('fitBtn').onclick = ()=>{ userZoom = 1; computeLayout(true); };
 
 document.querySelectorAll('[data-filter]').forEach(b=>{
   b.onclick = ()=>{
@@ -737,8 +763,8 @@ frame();
 
 async function doFirstView(){
   if(pendingZoom){
-    scale = fitScale * pendingZoom;
-    tx = 10; ty = 10;
+    userZoom = Math.max(0.5, Math.min(8, pendingZoom));
+    computeLayout(true);
     pendingZoom = 0; dirty = true;
   }
   if(pendingHover){

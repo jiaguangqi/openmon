@@ -182,11 +182,19 @@ WantedBy=multi-user.target
 
 ## 生产集群部署：推送模式（v14）
 
-- 拓扑：只有管理节点 `mgt` 跑 Web 服务；各计算节点只跑采集端，不监听任何端口
-- 节点端：systemd `paramon-lite.service`，环境变量 `PARAMON_PUSH=http://mgt:18080`、`PARAMON_JOBS_INTERVAL=10`；`PushAgent` 每秒把本机快照 gzip 后 POST 到聚合端 `/api/push`（约 7KB/s/节点）
-- 聚合端（mgt）：环境变量 `PARAMON_NODES=node1,node2,...`（纯节点名列表）；`Handler.push_store` 保存各节点最新快照，`RealCluster` 直接从 push_store 组装 `/api/cluster`；mgt 自身也经本地 HTTP 推送进集群墙
+- 拓扑：只有管理节点 `monitor01` 跑 Web 服务；各计算节点只跑采集端，不监听任何端口
+- 节点端：systemd `paramon-lite.service`，环境变量 `PARAMON_PUSH=http://monitor01:18080`、`PARAMON_JOBS_INTERVAL=10`；`PushAgent` 每秒把本机快照 gzip 后 POST 到聚合端 `/api/push`（约 7KB/s/节点）
+- 聚合端（`monitor01`）：环境变量 `PARAMON_NODES=node1,node2,...`（纯节点名列表）；`Handler.push_store` 保存各节点最新快照，`RealCluster` 直接从 push_store 组装 `/api/cluster`；`monitor01` 自身也经本地 HTTP 推送进集群墙
 - 节点新鲜度用服务端接收时间 `_recv_ts` 判断（集群内时钟可能不同步，以服务端接收时间为准）
-- 单节点详情也从 mgt 提供：`/node?node=<节点名>`，对应 `/api/snapshot?node=`、`/api/history?node=` 从 push_store 取；集群墙抽屉链接改为 `/node?node=...`
+- 单节点详情也从 `monitor01` 提供：`/node?node=<节点名>`，对应 `/api/snapshot?node=`、`/api/history?node=` 从 push_store 取；集群墙抽屉链接改为 `/node?node=...`
 - 作业数只统计 nodelist 含本节点的作业（PENDING 不再计入每个节点）
 - 部署范围：Slurm 全部计算节点 + 管理节点自身；已 drained/down 的节点显示为离线红瓦片
 - 访问：`http://<管理节点>:18080/`（客户端需能路由到集群内网）
+
+## 交互优化（v15–v17）
+
+- 集群墙滚轮：普通滚轮为上下翻页（纵向滚动节点网格）；**Ctrl + 滚轮** 才缩放（0.5×–8×，左上角对齐）
+- 缩放后自动重排：按缩放后的瓦片宽度重新计算列数（自适应窗口宽度），放大时列数减少、行数增多可纵向滚动，缩小时全部节点收回一屏；窗口尺寸变化时也按当前倍率重排
+- 工具栏 `＋/－`、`适应窗口`、双击空白区域、URL `?zoom=` 与滚轮缩放统一使用同一倍率
+- **双击某个节点**：直接进入该节点的单节点页面 `/node?node=<节点名>`（由管理节点提供）；单击仍打开右侧详情抽屉
+- 拖拽改为仅纵向平移，并限制在第一行到最后一行之间
