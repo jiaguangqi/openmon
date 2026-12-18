@@ -69,7 +69,7 @@ ssh root@<node> 'cd /opt/paramon-lite && setsid python3 agent.py > /var/log/para
 
 ```bash
 cd /opt/paramon-lite
-PARAMON_NODES="node01=http://192.168.1.101:18080,node02=http://192.168.1.102:18080" \
+PARAMON_NODES="node01=http://node01:18080,node02=http://node02:18080" \
   setsid python3 agent.py > /var/log/paramon-lite.log 2>&1 < /dev/null &
 ```
 
@@ -88,7 +88,7 @@ Description=Openmon node agent
 After=network.target
 
 [Service]
-Environment=PARAMON_NODES=node01=http://192.168.1.101:18080,node02=http://192.168.1.102:18080
+Environment=PARAMON_NODES=node01=http://node01:18080,node02=http://node02:18080
 ExecStart=/usr/bin/python3 /opt/paramon-lite/agent.py
 Restart=always
 RestartSec=3
@@ -179,3 +179,14 @@ WantedBy=multi-user.target
 | `cluster.html` | 集群监控窗口（节点墙）前端 |
 | `index.html` | 单节点实时单体窗口前端（历史 / 每核 / 进程 / 作业） |
 | `docs/screenshots/` | 界面截图 |
+
+## 生产集群部署：推送模式（v14）
+
+- 拓扑：只有管理节点 `mgt` 跑 Web 服务；各计算节点只跑采集端，不监听任何端口
+- 节点端：systemd `paramon-lite.service`，环境变量 `PARAMON_PUSH=http://mgt:18080`、`PARAMON_JOBS_INTERVAL=10`；`PushAgent` 每秒把本机快照 gzip 后 POST 到聚合端 `/api/push`（约 7KB/s/节点）
+- 聚合端（mgt）：环境变量 `PARAMON_NODES=node1,node2,...`（纯节点名列表）；`Handler.push_store` 保存各节点最新快照，`RealCluster` 直接从 push_store 组装 `/api/cluster`；mgt 自身也经本地 HTTP 推送进集群墙
+- 节点新鲜度用服务端接收时间 `_recv_ts` 判断（集群内时钟可能不同步，以服务端接收时间为准）
+- 单节点详情也从 mgt 提供：`/node?node=<节点名>`，对应 `/api/snapshot?node=`、`/api/history?node=` 从 push_store 取；集群墙抽屉链接改为 `/node?node=...`
+- 作业数只统计 nodelist 含本节点的作业（PENDING 不再计入每个节点）
+- 部署范围：Slurm 全部计算节点 + 管理节点自身；已 drained/down 的节点显示为离线红瓦片
+- 访问：`http://<管理节点>:18080/`（客户端需能路由到集群内网）
