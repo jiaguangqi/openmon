@@ -773,14 +773,51 @@ class DemoCluster(object):
         return {"ts": time.time(), "cluster": "DEMO-1000", "nodes": nodes}
 
 
+class PartitionsThread(threading.Thread):
+    """聚合端本地定期读取 Slurm 分区信息（节点 -> 分区映射 + 全部区名）。"""
+
+    def __init__(self, part_store):
+        threading.Thread.__init__(self, daemon=True)
+        self.store = part_store
+
+    def run(self):
+        while True:
+            try:
+                sq = "/opt/slurm/current/bin/sinfo" if os.path.exists("/opt/slurm/current/bin/sinfo") else "sinfo"
+                out = _run([sq, "-h", "-N", "-o", "%N %P"], timeout=10)
+                nmap = {}
+                allp = set()
+                for line in out.splitlines():
+                    parts = line.split()
+                    if len(parts) < 2:
+                        continue
+                    node = parts[0].split(",")[0]
+                    p = parts[1].rstrip("*").strip()
+                    if not p:
+                        continue
+                    allp.add(p)
+                    lst = nmap.setdefault(node, [])
+                    if p not in lst:
+                        lst.append(p)
+                for k in nmap:
+                    nmap[k].sort()
+                with self.store["lock"]:
+                    self.store["node_parts"] = nmap
+                    self.store["all"] = sorted(allp)
+            except Exception:
+                pass
+            time.sleep(30)
+
+
 class RealCluster(object):
     """真实节点聚合：从各节点 agent 的 /api/snapshot 拉数据，合成集群快照。"""
 
-    def __init__(self, endpoints, push_store=None):
+    def __init__(self, endpoints, push_store=None, part_store=None):
         # endpoints: [(name, base_url), ...]
         # push_store 不为 None 时：不主动拉取，改为消费各节点 POST 推送的快照
         self.endpoints = endpoints
         self.push_store = push_store
+        self.part_store = part_store
         self.nodes = {}
         self.lock = threading.Lock()
         self.cluster_name = "CLUSTER-" + str(len(endpoints)) + "NODES"
@@ -830,12 +867,18 @@ class RealCluster(object):
                     break
                 th.join(rem)
 
+        nmap = {}
+        if self.part_store is not None:
+            with self.part_store["lock"]:
+                nmap = dict(self.part_store.get("node_parts") or {})
         with self.lock:
             for name, url in self.endpoints:
                 snap = results.get(name)
                 prev = self.nodes.get(name)
                 if snap and snap.get("latest"):
-                    self.nodes[name] = self._to_node(name, url, snap)
+                    nd = self._to_node(name, url, snap)
+                    nd["partitions"] = nmap.get(name, [])
+                    self.nodes[name] = nd
                 else:
                     if prev is None:
                         prev = {"name": name, "type": "compute", "real": True, "url": url,
@@ -843,10 +886,12 @@ class RealCluster(object):
                                 "cpu": 0.0, "sywa": 0.0, "mem": 0.0, "swap": 0.0,
                                 "disk_r": 0.0, "disk_w": 0.0, "mem_r": 0.0, "mem_w": 0.0,
                                 "net_r": 0.0, "net_s": 0.0, "ib_r": 0.0, "ib_s": 0.0,
-                                "gpu": None, "jobs": 0, "hist": [], "down": 0}
+                                "gpu": None, "jobs": 0, "hist": [], "down": 0,
+                                "partitions": []}
                     prev = dict(prev)
                     prev["state"] = "offline"
                     prev["down"] = int(prev.get("down", 0)) + 1
+                    prev["partitions"] = nmap.get(name, prev.get("partitions") or [])
                     self.nodes[name] = prev
 
     @staticmethod
@@ -891,9 +936,13 @@ class RealCluster(object):
         }
 
     def snapshot(self):
+        parts = []
+        if self.part_store is not None:
+            with self.part_store["lock"]:
+                parts = list(self.part_store.get("all") or [])
         with self.lock:
             nodes = [self.nodes[n] for n, _ in self.endpoints if n in self.nodes]
-        return {"ts": time.time(), "cluster": self.cluster_name, "nodes": nodes}
+        return {"ts": time.time(), "cluster": self.cluster_name, "nodes": nodes, "partitions": parts}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1062,7 +1111,9 @@ def main():
                 continue
             seen.add(nm)
             endpoints.append((nm, u.strip()))
-        Handler.real_cluster = RealCluster(endpoints, push_store=push_store)
+        part_store = {"lock": threading.Lock(), "node_parts": {}, "all": []}
+        PartitionsThread(part_store).start()
+        Handler.real_cluster = RealCluster(endpoints, push_store=push_store, part_store=part_store)
         # 聚合端自身也作为一个节点推送（经本地 HTTP），这样集群墙里能看到管理节点自身
         s.start()
         PushAgent(s, "http://127.0.0.1:%d" % PORT).start()

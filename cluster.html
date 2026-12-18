@@ -75,6 +75,8 @@ footer .sw{width:14px;height:4px;display:inline-block;margin-right:5px;vertical-
   <button class="btn" data-filter="busy">高负载</button>
   <button class="btn" data-filter="idle">空闲</button>
   <button class="btn" data-filter="offline">离线</button>
+  <span style="color:var(--dim);margin-left:6px">分区</span>
+  <select id="partSel"><option value="">全部分区</option></select>
   <span style="color:var(--dim);margin-left:6px">排序</span>
   <select id="sortSel">
     <option value="name">节点编号</option>
@@ -82,6 +84,7 @@ footer .sw{width:14px;height:4px;display:inline-block;margin-right:5px;vertical-
     <option value="mem">内存使用率</option>
     <option value="disk">磁盘速率</option>
     <option value="jobs">作业数</option>
+    <option value="partition">分区</option>
   </select>
   <input id="search" placeholder="搜索节点名…">
   <span class="spacer"></span>
@@ -132,6 +135,7 @@ let allNodes = [], viewNodes = [];
 let scale = 1, tx = 0, ty = 0, fitScale = 1, cols = 1;
 let userZoom = 1;   // 用户缩放倍率（相对“整个集群自适应窗口”的基准）
 let filter = 'all', sortKey = 'name', query = '';
+let partFilter = '', partitions = [], partsSig = '';
 let dirty = true, paused = false;
 let hoverIdx = -1, hoverName = '', selectedName = null;
 let drag = null; // {x,y,tx,ty,moved}
@@ -144,6 +148,7 @@ function isAbnormal(n){
 function applyFilter(resetView){
   let arr = allNodes.filter(n=>{
     if(query && n.name.toLowerCase().indexOf(query.toLowerCase()) < 0) return false;
+    if(partFilter && !(n.partitions || []).includes(partFilter)) return false;
     if(filter === 'all') return true;
     if(filter === 'abnormal') return isAbnormal(n);
     if(filter === 'busy') return n.state !== 'offline' && n.cpu > 60;
@@ -158,6 +163,11 @@ function applyFilter(resetView){
     if(key === 'mem') return b.mem - a.mem;
     if(key === 'disk') return (b.disk_r + b.disk_w) - (a.disk_r + a.disk_w);
     if(key === 'jobs') return (b.jobs||0) - (a.jobs||0);
+    if(key === 'partition'){
+      const pa = (a.partitions || [])[0] || '\uffff', pb = (b.partitions || [])[0] || '\uffff';
+      if(pa !== pb) return pa < pb ? -1 : 1;
+      return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+    }
     return 0;
   });
   viewNodes = arr;
@@ -571,6 +581,7 @@ function renderHoverCard(n){
     ['IB 收 / 发', (n.ib_r||0).toFixed(1) + ' / ' + (n.ib_s||0).toFixed(1) + ' MB/s'],
     ['作业数', String(n.jobs || 0)],
     ['节点类型', n.type || '-'],
+    ['分区', (n.partitions && n.partitions.length) ? n.partitions.join(', ') : '-'],
   ];
   document.getElementById('hcGrid').innerHTML = rows.map(r=>`<div><span>${r[0]}</span><span>${r[1]}</span></div>`).join('');
 }
@@ -687,6 +698,18 @@ document.querySelectorAll('[data-filter]').forEach(b=>{
   };
 });
 document.getElementById('sortSel').onchange = e=>{ sortKey = e.target.value; applyFilter(true); };
+function updatePartOptions(list){
+  list = list || [];
+  const sig = list.join(',');
+  if(sig === partsSig) return;
+  partsSig = sig;
+  const sel = document.getElementById('partSel');
+  const cur = partFilter || sel.value;
+  sel.innerHTML = '<option value="">全部分区</option>' + list.map(p=>`<option value="${p.replace(/"/g,'&quot;')}">${p}</option>`).join('');
+  if(cur && list.indexOf(cur) >= 0) sel.value = cur;
+  else if(cur){ partFilter = ''; sel.value = ''; }
+}
+document.getElementById('partSel').onchange = e=>{ partFilter = e.target.value; applyFilter(true); };
 document.getElementById('search').oninput = e=>{ query = e.target.value.trim(); applyFilter(true); };
 let pauseBtn = document.getElementById('pauseBtn');
 pauseBtn.onclick = ()=>{ paused = !paused; pauseBtn.classList.toggle('on', paused); pauseBtn.textContent = paused ? '继续刷新' : '暂停刷新'; };
@@ -699,6 +722,7 @@ function openDrawer(n){
     `<h3>${n.name} ${n.real?'<span style="color:#4d8bd6;font-size:11px">实时节点</span>':''} ${st}<span class="x" onclick="closeDrawer()">×</span></h3>` +
     `<table>
       <tr><td>类型</td><td>${n.type||'-'}</td></tr>
+      <tr><td>分区</td><td>${(n.partitions && n.partitions.length) ? n.partitions.join(', ') : '-'}</td></tr>
       <tr><td>CPU ALL / SYWA</td><td>${n.cpu.toFixed(1)}% / ${(n.sywa||0).toFixed(1)}%</td></tr>
       <tr><td>内存使用</td><td>${n.mem.toFixed(1)}%</td></tr>
       <tr><td>SWAP 使用</td><td>${(n.swap||0).toFixed(1)}%</td></tr>
@@ -721,8 +745,17 @@ async function fetchLoop(){
       const r = await fetch('/api/cluster' + (location.search.indexOf('demo=1')>=0 ? '?demo=1' : ''), {cache:'no-store'});
       const j = await r.json();
       allNodes = j.nodes || [];
+      updatePartOptions(j.partitions || []);
       document.getElementById('clusterMeta').textContent = j.cluster + ' · ' + new Date((j.ts||0)*1000).toLocaleTimeString();
-      if(firstFetch){ firstFetch = false; applyFilter(true); doFirstView(); }
+      if(firstFetch){
+        firstFetch = false;
+        if(pendingPart){
+          partFilter = pendingPart;
+          const ps = document.getElementById('partSel');
+          if([...ps.options].some(o=>o.value === pendingPart)) ps.value = pendingPart;
+        }
+        applyFilter(true); doFirstView();
+      }
       else applyFilter(false);
       // 若悬停中，用新数据重绘大图
       if(hoverName && hoverIdx >= 0){
@@ -756,6 +789,7 @@ if(qp.get('filter')){
 let pendingZoom = qp.get('zoom') ? parseFloat(qp.get('zoom')) : 0;
 let pendingNode = qp.get('node') || '';
 let pendingHover = qp.get('hover') || '';
+let pendingPart = qp.get('part') || '';
 let firstFetch = true;
 resize();
 fetchLoop();
