@@ -786,6 +786,11 @@ if(qp.get('filter')){
   const b = document.querySelector('[data-filter="'+qp.get('filter')+'"]');
   if(b){ filter = qp.get('filter'); document.querySelectorAll('[data-filter]').forEach(x=>x.classList.remove('on')); b.classList.add('on'); }
 }
+if(qp.get('sort')){
+  const sv = qp.get('sort');
+  const ss = document.getElementById('sortSel');
+  if([...ss.options].some(o=>o.value === sv)){ sortKey = sv; ss.value = sv; }
+}
 let pendingZoom = qp.get('zoom') ? parseFloat(qp.get('zoom')) : 0;
 let pendingNode = qp.get('node') || '';
 let pendingHover = qp.get('hover') || '';
