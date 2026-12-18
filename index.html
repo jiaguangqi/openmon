@@ -1,0 +1,507 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Cache-Control" content="no-store, no-cache, must-revalidate">
+<meta http-equiv="Pragma" content="no-cache">
+<title>openmon · 实时单体窗口</title>
+<style>
+:root{
+  --bg:#eef0f3; --panel:#ffffff; --line:#c7ccd4; --text:#1d232a; --dim:#666f7a;
+  --frame:#8c8c8c;
+  --cpu-all:#00e000; --cpu-eff:#7dff5a; --cpu-sywa:#8b0000;
+  --mem:#d6d600; --membw:#7a7a00; --swap:#ff0000;
+  --disk-r:#ff8c00; --disk-w:#1e90ff; --nfs-r:#ff8c00; --nfs-w:#1e90ff;
+  --net:#ff00ff; --net-r:#00e0e8;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:13px/1.45 "Menlo","Consolas","PingFang SC","Microsoft YaHei",sans-serif}
+header{display:flex;align-items:center;gap:16px;padding:8px 16px;background:#fff;border-bottom:1px solid var(--line);flex-wrap:wrap}
+header h1{font-size:14px;margin:0;font-weight:600;letter-spacing:.3px;color:#111;display:flex;align-items:center;gap:7px}
+header h1 .logo{display:inline-block;width:16px;height:16px;border-radius:3px;background:#1e6fd9;position:relative}
+header h1 .logo::after{content:"";position:absolute;left:3px;top:3px;right:3px;bottom:3px;background:linear-gradient(#00e000 0 55%,#000 55%);border-radius:1px}
+header .meta{color:var(--dim);font-size:12px}
+header .spacer{flex:1}
+.btn{border:1px solid var(--line);background:#fff;color:var(--text);padding:4px 10px;border-radius:3px;cursor:pointer;font:inherit;font-size:12px}
+.btn:hover{background:#eaf2fc;border-color:#7aa7dd}
+.btn.on{background:#d6e8ff;border-color:#4a90d9;color:#0b4f9c}
+main{padding:12px 16px 24px}
+/* Openmon 单体窗口：黑色内容区 + 灰色立体边框 + 灰色分隔线 */
+.window{background:var(--frame);border:1px solid #6e6e6e;box-shadow:inset 1px 1px 0 #b5b5b5,inset -1px -1px 0 #5e5e5e;padding:4px;display:grid;
+  grid-template-columns: 1.15fr 2.6fr 1.15fr; grid-template-rows: 360px 124px; gap:3px}
+.cell{position:relative;background:#000;overflow:hidden}
+.cell::after{content:"";position:absolute;inset:0;border:1px dashed rgba(170,200,230,.62);pointer-events:none;z-index:3}
+.cell .tag{position:absolute;left:5px;top:3px;font-size:11px;color:#d0d0d0;background:rgba(0,0,0,.6);padding:0 4px;z-index:2;pointer-events:none}
+.cell .val{position:absolute;right:5px;bottom:3px;font-size:11px;color:#eaeaea;background:rgba(0,0,0,.6);padding:0 4px;z-index:2;pointer-events:none}
+.col{display:flex;flex-direction:column;gap:3px;min-height:0}
+.col .cell{flex:1}
+/* 垂直填充块（自下而上） */
+.vfill{position:absolute;left:0;right:0;bottom:0;transition:height .35s linear}
+.hfill{position:absolute;left:0;top:0;bottom:0;transition:width .35s linear}
+.rowb{display:grid;grid-template-columns:1fr 1fr;grid-column:1 / -1;gap:3px}
+.colb{display:flex;flex-direction:column;gap:3px;min-height:0}
+.colb .cell{flex:1}
+/* 中间 CPU 区 */
+#coreTip{position:absolute;display:none;background:rgba(8,12,16,.96);border:1px solid #555;border-radius:3px;padding:5px 8px;font-size:11px;line-height:1.55;z-index:6;pointer-events:none;white-space:nowrap;box-shadow:0 4px 16px rgba(0,0,0,.5)}
+.cpu-wrap{position:absolute;inset:0}
+#cpuCanvas{width:100%;height:100%;display:block}
+.cpu-stats{position:absolute;right:8px;top:6px;text-align:right;font-size:11px;background:rgba(0,0,0,.65);padding:4px 7px;line-height:1.6;color:#ddd}
+.cpu-stats b{font-size:14px}
+.legend{display:flex;flex-wrap:wrap;gap:8px 16px;margin-top:10px;color:#333;font-size:11px}
+.legend span{display:inline-flex;align-items:center;gap:5px}
+.sw{width:14px;height:4px;display:inline-block}
+h2.sec{font-size:13px;margin:18px 0 8px;color:#111;font-weight:600}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:3px;padding:10px 12px;overflow:auto}
+table{width:100%;border-collapse:collapse;font-size:12px}
+th,td{text-align:left;padding:4px 6px;border-bottom:1px solid #e3e6ea;white-space:nowrap}
+th{color:var(--dim);font-weight:500}
+.badge{display:inline-block;padding:0 5px;border-radius:2px;font-size:10px;margin-right:4px}
+.badge.slurm{background:#dbeafe;color:#1a56a8}
+.badge.lsf{background:#ede4ff;color:#5b2a9e}
+.run{color:#0a8a2a}.pend{color:#b06a00}
+/* 每核 */
+.cores{display:grid;grid-template-columns:repeat(10,1fr);gap:4px}
+.core{background:#0d1116;border:1px solid #262c33;border-radius:2px;padding:3px;font-size:10px;position:relative;height:46px;overflow:hidden}
+.core .cf{position:absolute;left:0;right:0;bottom:0;background:#00a000;opacity:.75}
+.core .cl{position:relative;z-index:1;color:#cfe;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.core .cn{position:relative;z-index:1;color:#fff;font-weight:600}
+#histWrap{display:none}
+.hists{display:grid;grid-template-columns:repeat(2,1fr);gap:10px}
+.hist{background:#fff;border:1px solid var(--line);border-radius:3px;padding:6px 8px}
+.hist .ht{font-size:11px;color:var(--dim);margin-bottom:2px;display:flex;justify-content:space-between}
+.hist canvas{width:100%;height:92px;display:block}
+small.note{color:#888}
+</style>
+</head>
+<body>
+<header>
+  <h1><span class="logo"></span>Openmon 旗舰版 <span style="color:#666f7a;font-weight:400">· 实时单体窗口（openmon）</span></h1>
+  <div class="meta" id="hdrMeta">connecting…</div>
+  <div class="spacer"></div>
+  <a class="btn" id="btnBackCluster" href="/" style="text-decoration:none" title="返回集群监控窗口">← 集群窗口</a>
+  <button class="btn" id="btnW" title="切换实时 / 历史窗口 (W)">W 历史</button>
+  <button class="btn" id="btnP" title="显示每核与进程 (P)">P 进程</button>
+  <button class="btn" id="btnJ" title="作业信息 (J)">J 作业</button>
+</header>
+
+<main>
+  <!-- 实时单体窗口 -->
+  <div class="window" id="win">
+    <!-- 左列：SWAP / 内存 -->
+    <div class="col">
+      <div class="cell" title="SWAP 实时使用率，上限 100%">
+        <div class="tag" style="color:#ff6b6b">SWAP 实时使用率</div>
+        <div class="vfill" id="fSwapRT" style="background:var(--swap)"></div>
+        <div class="val" id="vSwapRT">-</div>
+      </div>
+      <div class="cell" title="SWAP 使用率，上限 100%">
+        <div class="tag" style="color:#ff6b6b">SWAP 使用率</div>
+        <div class="vfill" id="fSwap" style="background:var(--swap);opacity:.8"></div>
+        <div class="val" id="vSwap">-</div>
+      </div>
+      <div class="cell" title="内存读速率（vmstat pgpgin 代理），上限 100GB/s">
+        <div class="tag" style="color:#d9d36b">内存读速率</div>
+        <div class="vfill" id="fMemR" style="background:var(--membw)"></div>
+        <div class="val" id="vMemR">-</div>
+      </div>
+      <div class="cell" title="内存写速率（vmstat pgpgout 代理），上限 100GB/s">
+        <div class="tag" style="color:#d9d36b">内存写速率</div>
+        <div class="vfill" id="fMemW" style="background:var(--membw);opacity:.8"></div>
+        <div class="val" id="vMemW">-</div>
+      </div>
+      <div class="cell" title="内存使用率，上限 100%">
+        <div class="tag" style="color:#fff27a">内存使用率</div>
+        <div class="vfill" id="fMem" style="background:var(--mem)"></div>
+        <div class="val" id="vMem">-</div>
+      </div>
+    </div>
+
+    <!-- 中间：CPU -->
+    <div class="cell">
+      <div class="cpu-wrap"><canvas id="cpuCanvas"></canvas></div>
+      <div class="tag" id="cpuTitle" style="color:#7dff5a">CPU（每列一个核；红=CPUSYWA，绿=CPU ALL）</div>
+      <div id="coreTip"></div>
+      <div class="cpu-stats">
+        <div>CPU ALL <b id="vCpuAll">-</b></div>
+        <div>CPU SYWA <b id="vCpuSywa" style="color:#ff7b7b">-</b></div>
+        <div>有效计算 <b id="vCpuEff" style="color:#7dff5a">N/A</b></div>
+        <div><small class="note">峰值 <span id="vPeak">-</span> Gflops</small></div>
+      </div>
+    </div>
+
+    <!-- 右列：网络 / IB -->
+    <div class="col">
+      <div class="cell" title="网络发送速率，上限 120MB/s">
+        <div class="tag" style="color:#ff8cff">网络发送速率</div>
+        <div class="vfill" id="fNetS" style="background:var(--net)"></div>
+        <div class="val" id="vNetS">-</div>
+      </div>
+      <div class="cell" title="IB 发送速率，上限 1500MB/s">
+        <div class="tag" style="color:#ff8cff">IB 发送速率</div>
+        <div class="vfill" id="fIbS" style="background:var(--net);opacity:.75"></div>
+        <div class="val" id="vIbS">-</div>
+      </div>
+      <div class="cell" title="网络接收速率，上限 120MB/s">
+        <div class="tag" style="color:#7ff0ff">网络接收速率</div>
+        <div class="vfill" id="fNetR" style="background:var(--net-r)"></div>
+        <div class="val" id="vNetR">-</div>
+      </div>
+      <div class="cell" title="IB 接收速率，上限 1500MB/s">
+        <div class="tag" style="color:#7ff0ff">IB 接收速率</div>
+        <div class="vfill" id="fIbR" style="background:var(--net-r);opacity:.75"></div>
+        <div class="val" id="vIbR">-</div>
+      </div>
+    </div>
+
+    <!-- 底行 2x2：左=磁盘读/NFS 读，右=磁盘写/NFS 写（同 Openmon） -->
+    <div class="rowb">
+      <div class="colb">
+        <div class="cell" title="磁盘读速率，上限 100MB/s">
+          <div class="tag" style="color:#ffb866">磁盘读速率</div>
+          <div class="hfill" id="fDiskR" style="background:var(--disk-r)"></div>
+          <div class="val" id="vDiskR">-</div>
+        </div>
+        <div class="cell" title="NFS 读速率，上限 100MB/s">
+          <div class="tag" style="color:#ffb866">NFS 读速率</div>
+          <div class="hfill" id="fNfsR" style="background:var(--nfs-r)"></div>
+          <div class="val" id="vNfsR">-</div>
+        </div>
+      </div>
+      <div class="colb">
+        <div class="cell" title="磁盘写速率，上限 100MB/s">
+          <div class="tag" style="color:#7fc4ff">磁盘写速率</div>
+          <div class="hfill" id="fDiskW" style="background:var(--disk-w)"></div>
+          <div class="val" id="vDiskW">-</div>
+        </div>
+        <div class="cell" title="NFS 写速率，上限 100MB/s">
+          <div class="tag" style="color:#7fc4ff">NFS 写速率</div>
+          <div class="hfill" id="fNfsW" style="background:var(--nfs-w)"></div>
+          <div class="val" id="vNfsW">-</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="legend">
+    <span><i class="sw" style="background:var(--cpu-all)"></i>CPU(all)%</span>
+    <span><i class="sw" style="background:var(--cpu-eff)"></i>Gflops%</span>
+    <span><i class="sw" style="background:var(--cpu-sywa)"></i>CPU(syswa)%</span>
+    <span><i class="sw" style="background:var(--mem)"></i>Memory%</span>
+    <span><i class="sw" style="background:var(--membw)"></i>MemRW</span>
+    <span><i class="sw" style="background:var(--swap)"></i>Swap%</span>
+    <span><i class="sw" style="background:var(--net)"></i>Net Send</span>
+    <span><i class="sw" style="background:var(--net-r)"></i>Net Recv</span>
+    <span><i class="sw" style="background:var(--disk-r)"></i>Disk Read</span>
+    <span><i class="sw" style="background:var(--disk-w)"></i>Disk Write</span>
+    <span><i class="sw" style="background:#c000c0"></i>IB Send</span>
+    <span><i class="sw" style="background:#009999"></i>IB Recv</span>
+  </div>
+
+  <!-- 历史窗口 -->
+  <div id="histWrap">
+    <h2 class="sec">历史数据窗口（W 切换）</h2>
+    <div class="hists" id="hists"></div>
+  </div>
+
+  <!-- 进程 / 每核 -->
+  <div id="procWrap" style="display:none">
+    <h2 class="sec">每核 CPU 与进程（P 切换）</h2>
+    <div class="panel" style="margin-bottom:10px">
+      <div class="cores" id="cores"></div>
+    </div>
+    <div class="panel">
+      <table id="procTbl">
+        <thead><tr><th>PID</th><th>用户</th><th>进程</th><th>CPU%</th><th>RSS(MB)</th><th>状态</th><th>核</th><th>命令</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- 作业 -->
+  <div id="jobWrap" style="display:none">
+    <h2 class="sec">作业信息（J 切换 · Slurm + LSF）</h2>
+    <div class="panel">
+      <table id="jobTbl">
+        <thead><tr><th>调度器</th><th>作业号</th><th>用户</th><th>作业名</th><th>状态</th><th>CPU</th><th>时长</th><th>节点</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </div>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+let showHist=false, showProc=false, showJobs=false;
+let lastSnap=null;
+const NODE_Q = (new URLSearchParams(location.search).get('node') || '').trim();
+const api = p => p + (NODE_Q ? (p.indexOf('?')>=0?'&':'?') + 'node=' + encodeURIComponent(NODE_Q) : '');
+
+function fmt(v, unit, d){
+  if(v===null||v===undefined) return 'N/A';
+  return Number(v).toFixed(d===undefined?1:d)+unit;
+}
+function pct(x,max){ if(!isFinite(x)||max<=0) return 0; return Math.max(0, Math.min(100, x/max*100)); }
+
+$('btnW').onclick = ()=>{ showHist=!showHist; $('btnW').classList.toggle('on',showHist); $('histWrap').style.display=showHist?'block':'none';
+  if(showHist){ fetch(api('/api/history'),{cache:'no-store'}).then(r=>r.json()).then(j=>{histSamples=j.samples||[]; drawHistory();}).catch(()=>{}); } };
+$('btnP').onclick = ()=>{ showProc=!showProc; $('btnP').classList.toggle('on',showProc); $('procWrap').style.display=showProc?'block':'none'; };
+$('btnJ').onclick = ()=>{ showJobs=!showJobs; $('btnJ').classList.toggle('on',showJobs); $('jobWrap').style.display=showJobs?'block':'none'; };
+window.addEventListener('keydown', e=>{
+  const k=e.key.toLowerCase();
+  if(k==='w') $('btnW').click();
+  if(k==='p') $('btnP').click();
+  if(k==='j') $('btnJ').click();
+});
+
+const cpuCanvas = $('cpuCanvas');
+const coreTip = $('coreTip');
+let coreData = [];
+let hoverCore = -1;
+
+function drawCpu(cores){
+  cores = cores || coreData || [];
+  const w = cpuCanvas.clientWidth, h = cpuCanvas.clientHeight;
+  const dpr = window.devicePixelRatio||1;
+  if(cpuCanvas.width!==Math.round(w*dpr)||cpuCanvas.height!==Math.round(h*dpr)){ cpuCanvas.width=Math.round(w*dpr); cpuCanvas.height=Math.round(h*dpr); }
+  const ctx = cpuCanvas.getContext('2d');
+  ctx.setTransform(dpr,0,0,dpr,0,0);
+  ctx.clearRect(0,0,w,h);
+  const pad = {l:38, r:10, t:28, b:18};
+  const iw = w-pad.l-pad.r, ih = h-pad.t-pad.b;
+  // 背景网格 + 刻度
+  ctx.strokeStyle='#2f353c'; ctx.lineWidth=1;
+  ctx.font='10px Menlo,monospace'; ctx.textBaseline='middle';
+  [0,25,50,75,100].forEach(p=>{
+    const y = pad.t + ih*(100-p)/100;
+    ctx.beginPath(); ctx.moveTo(pad.l,y); ctx.lineTo(w-pad.r,y); ctx.stroke();
+    ctx.fillStyle='#8a97a5'; ctx.textAlign='right';
+    ctx.fillText(p+'%', pad.l-5, y);
+  });
+  const n = cores.length || 1;
+  const slot = iw / n;
+  const bw = Math.max(1, Math.min(slot*0.72, 46));
+  ctx.textAlign='center'; ctx.textBaseline='alphabetic';
+  cores.forEach((c,i)=>{
+    const x = pad.l + i*slot + (slot-bw)/2;
+    const all = Math.max(0, Math.min(100, c.all||0));
+    const sy = Math.min(all, Math.max(0, c.sywa||0));
+    // 背景槽
+    ctx.fillStyle = i===hoverCore ? '#354a5e' : '#1b232b';
+    ctx.fillRect(pad.l + i*slot + 1, pad.t, slot - 2, ih);
+    // CPU ALL 绿
+    const hAll = ih*all/100, hSy = ih*sy/100;
+    if(hAll > 0.3){
+      ctx.fillStyle='#00e000';
+      ctx.fillRect(x, pad.t+ih-hAll, bw, hAll);
+    }
+    // CPUSYWA 红（底部）
+    if(hSy > 0.3){
+      ctx.fillStyle='#8b0000';
+      ctx.fillRect(x, pad.t+ih-hSy, bw, hSy);
+    }
+    // 每核占用 top 进程标记
+    if(c.proc && bw >= 8){
+      ctx.fillStyle='#7dff5a';
+      ctx.fillRect(x + bw/2 - 1.5, pad.t + ih - hAll - 6, 3, 3);
+    }
+  });
+  // 核编号（按可读间距抽样）
+  const step = Math.max(1, Math.ceil(24/slot));
+  ctx.fillStyle='#8a97a5'; ctx.font='10px Menlo,monospace'; ctx.textBaseline='top';
+  cores.forEach((c,i)=>{
+    if(i % step === 0){
+      const x = pad.l + i*slot + slot/2;
+      ctx.fillText(String(c.core !== undefined ? c.core : i), x, pad.t + ih + 4);
+    }
+  });
+  // 左上角统计
+  ctx.textAlign='left'; ctx.textBaseline='top'; ctx.fillStyle='#7f8c99';
+  ctx.fillText(n + ' 核', 8, 8);
+}
+
+function hitCore(mx, my){
+  const w = cpuCanvas.clientWidth, h = cpuCanvas.clientHeight;
+  const pad = {l:38, r:10, t:28, b:18};
+  const iw = w-pad.l-pad.r, ih = h-pad.t-pad.b;
+  if(mx < pad.l || mx > w-pad.r || my < pad.t || my > pad.t+ih) return -1;
+  const n = coreData.length; if(!n) return -1;
+  const i = Math.floor((mx - pad.l) / (iw / n));
+  return (i >= 0 && i < n) ? i : -1;
+}
+
+cpuCanvas.addEventListener('mousemove', e=>{
+  const rect = cpuCanvas.getBoundingClientRect();
+  const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+  const i = hitCore(mx, my);
+  if(i !== hoverCore){ hoverCore = i; drawCpu(); }
+  if(i < 0){ coreTip.style.display='none'; return; }
+  const c = coreData[i];
+  coreTip.innerHTML = `核 <b>${c.core !== undefined ? c.core : i}</b> ·
+    ALL <b style="color:#58e07a">${(c.all||0).toFixed(1)}%</b> ·
+    SYWA <b style="color:#ff7b7b">${(c.sywa||0).toFixed(1)}%</b>` +
+    (c.proc ? `<br>进程 <b>${c.proc.name}</b> [${c.proc.user}] pid ${c.proc.pid}` : '');
+  coreTip.style.display = 'block';
+  const tipW = coreTip.offsetWidth || 180, tipH = coreTip.offsetHeight || 40;
+  let px = mx + 14, py = my + 14;
+  if(px + tipW > w - 4) px = mx - tipW - 10;
+  if(py + tipH > h - 4) py = my - tipH - 10;
+  coreTip.style.left = px + 'px'; coreTip.style.top = py + 'px';
+});
+cpuCanvas.addEventListener('mouseleave', ()=>{ hoverCore = -1; coreTip.style.display='none'; drawCpu(); });
+
+function render(snap){
+  lastSnap = snap;
+  const s = snap.latest || {};
+  const L = snap.limits || {};
+  const hostMeta = `${s.host||''} · ${s.cpu_model||''} · ${s.ncores||''}C · ${s.mem_total_gb||''}GB · load ${s.load1??'-'} · up ${Math.round((s.uptime||0)/86400)}d`;
+  $('hdrMeta').textContent = hostMeta;
+
+  // 左侧
+  $('fSwapRT').style.height = pct(s.swap_used, L.swap||100)+'%';
+  $('vSwapRT').textContent = fmt(s.swap_used,'%');
+  $('fSwap').style.height = pct(s.swap_used, L.swap||100)+'%';
+  $('vSwap').textContent = fmt(s.swap_used,'%') + (s.swap_total_gb?` / ${s.swap_total_gb}GB`:'');
+  $('fMemR').style.height = pct(s.mem_read, L.mem_rw||1)+'%';
+  $('vMemR').textContent = fmt(s.mem_read,' MB/s',2);
+  $('fMemW').style.height = pct(s.mem_write, L.mem_rw||1)+'%';
+  $('vMemW').textContent = fmt(s.mem_write,' MB/s',2);
+  $('fMem').style.height = pct(s.mem_used, 100)+'%';
+  $('vMem').textContent = fmt(s.mem_used,'%') + (s.mem_used_gb?` (${s.mem_used_gb}/${s.mem_total_gb}GB)`:'');
+
+  // 右列
+  $('fNetS').style.height = pct(s.net_send, L.net||120)+'%';
+  $('vNetS').textContent = fmt(s.net_send,' MB/s',2);
+  $('fIbS').style.height = pct(s.ib_send, L.ib||1500)+'%';
+  $('vIbS').textContent = fmt(s.ib_send,' MB/s',2);
+  $('fNetR').style.height = pct(s.net_recv, L.net||120)+'%';
+  $('vNetR').textContent = fmt(s.net_recv,' MB/s',2);
+  $('fIbR').style.height = pct(s.ib_recv, L.ib||1500)+'%';
+  $('vIbR').textContent = fmt(s.ib_recv,' MB/s',2);
+
+  // 底行
+  $('fDiskR').style.width = pct(s.disk_read, L.disk||100)+'%';
+  $('vDiskR').textContent = fmt(s.disk_read,' MB/s',2);
+  $('fDiskW').style.width = pct(s.disk_write, L.disk||100)+'%';
+  $('vDiskW').textContent = fmt(s.disk_write,' MB/s',2);
+  $('fNfsR').style.width = pct(s.nfs_read, L.nfs||100)+'%';
+  $('vNfsR').textContent = fmt(s.nfs_read,' MB/s',2);
+  $('fNfsW').style.width = pct(s.nfs_write, L.nfs||100)+'%';
+  $('vNfsW').textContent = fmt(s.nfs_write,' MB/s',2);
+
+  // CPU 区
+  $('vCpuAll').textContent = fmt(s.cpu_all,'%');
+  $('vCpuSywa').textContent = fmt(s.cpu_sywa,'%');
+  $('vCpuEff').textContent = (s.cpu_eff===null||s.cpu_eff===undefined) ? 'N/A' : fmt(s.cpu_eff,'%');
+  $('vPeak').textContent = s.cpu_peak_gflops ? s.cpu_peak_gflops : '-';
+  coreData = snap.cores || [];
+  $('cpuTitle').textContent = `CPU（${coreData.length || s.ncores || 0} 核 · 每列一个核；红=CPUSYWA，绿=CPU ALL）`;
+  drawCpu(coreData);
+
+  // 每核 / 进程
+  if(showProc){
+    const cores = snap.cores||[];
+    const cg = $('cores'); cg.innerHTML = '';
+    cores.forEach(c=>{
+      const d = document.createElement('div'); d.className='core';
+      const p = c.proc;
+      d.innerHTML = `<div class="cf" style="height:${pct(c.all,100)}%;background:${c.all>80?'#b3261e':(c.all>40?'#0a7a2a':'#1f5c35')}"></div>
+        <div class="cl">c${c.core}</div><div class="cn">${(c.all||0).toFixed(0)}%</div>
+        <div class="cl" title="${p?p.name+' ['+p.user+'] pid '+p.pid:''}">${p?p.name:''}</div>`;
+      cg.appendChild(d);
+    });
+    const tb = $('procTbl').querySelector('tbody');
+    tb.innerHTML = (snap.procs||[]).map(p=>`<tr><td>${p.pid}</td><td>${p.user}</td><td>${p.name}</td><td>${(p.cpu||0).toFixed(1)}</td><td>${p.mem_mb}</td><td>${p.state}</td><td>${p.core}</td><td title="${p.cmd}">${p.cmd.slice(0,60)}</td></tr>`).join('');
+  }
+  // 作业
+  if(showJobs){
+    const tb = $('jobTbl').querySelector('tbody');
+    const jobs = snap.jobs||[];
+    if(!jobs.length){ tb.innerHTML = '<tr><td colspan="8" style="color:#8b98a5">该节点当前没有作业</td></tr>'; }
+    else {
+      tb.innerHTML = jobs.map(j=>{
+        const st = /RUN/i.test(j.state)?'run':(/PEND/i.test(j.state)?'pend':'');
+        return `<tr><td><span class="badge ${j.sched}">${j.sched.toUpperCase()}</span></td><td>${j.jobid}</td><td>${j.user}</td><td>${j.name}</td><td class="${st}">${j.state}</td><td>${j.cpus||'-'}</td><td>${j.time||j.start||'-'}</td><td>${j.nodes||'-'}</td></tr>`;
+      }).join('');
+    }
+  }
+  if(showHist) drawHistory();
+}
+
+async function tick(){
+  try{
+    const r = await fetch(api('/api/snapshot'), {cache:'no-store'});
+    render(await r.json());
+  }catch(e){ $('hdrMeta').textContent = 'disconnected: '+e; }
+  setTimeout(tick, 1000);
+}
+
+/* ---------- 历史曲线 ---------- */
+const HIST_DEFS = [
+  {key:'cpu_all', label:'CPU ALL', unit:'%', max:100, color:'#00e000', second:'cpu_sywa', color2:'#8b0000'},
+  {key:'mem_used', label:'内存使用率', unit:'%', max:100, color:'#d6d600'},
+  {key:'disk_read', label:'磁盘读', unit:'MB/s', color:'#ff8c00', second:'disk_write', color2:'#1e90ff', label2:'磁盘写'},
+  {key:'net_recv', label:'网络接收', unit:'MB/s', color:'#00e0e8', second:'net_send', color2:'#ff00ff', label2:'网络发送'},
+  {key:'mem_read', label:'内存读', unit:'MB/s', color:'#7a7a00', second:'mem_write', color2:'#b8b200', label2:'内存写'},
+  {key:'swap_used', label:'SWAP 使用率', unit:'%', max:100, color:'#ff0000'},
+];
+let histSamples = [];
+let histBuilt = false;
+function buildHistDom(){
+  const wrap = $('hists'); wrap.innerHTML='';
+  HIST_DEFS.forEach((d,i)=>{
+    const el = document.createElement('div'); el.className='hist';
+    el.innerHTML = `<div class="ht"><span style="color:${d.color}">${d.label}${d.label2?' / <span style="color:'+d.color2+'">'+d.label2+'</span>':''}</span><span id="hv${i}"></span></div><canvas id="hc${i}"></canvas>`;
+    wrap.appendChild(el);
+  });
+  histBuilt = true;
+}
+function drawHistOne(i, d, samples){
+  const cv = $('hc'+i); if(!cv) return;
+  const w = cv.clientWidth, h = cv.clientHeight;
+  const dpr = window.devicePixelRatio||1;
+  if(cv.width!==w*dpr||cv.height!==h*dpr){ cv.width=w*dpr; cv.height=h*dpr; }
+  const ctx = cv.getContext('2d'); ctx.setTransform(dpr,0,0,dpr,0,0); ctx.clearRect(0,0,w,h);
+  if(!samples.length) return;
+  // 自动上限：百分比固定 100，速率取窗口最大值 * 1.2（至少 1）
+  let mx = d.max;
+  if(!mx){
+    mx = 1;
+    samples.forEach(s=>{ mx = Math.max(mx, s[d.key]||0, d.second?(s[d.second]||0):0); });
+    mx *= 1.2;
+  }
+  const pad = 6, iw = w-pad*2, ih = h-pad*2;
+  const step = iw / Math.max(1, samples.length-1);
+  function line(key, color){
+    ctx.strokeStyle=color; ctx.lineWidth=1.2; ctx.beginPath();
+    samples.forEach((s,idx)=>{
+      const x = pad + idx*step;
+      const y = pad + ih - ih*Math.min(1, (s[key]||0)/mx);
+      idx?ctx.lineTo(x,y):ctx.moveTo(x,y);
+    });
+    ctx.stroke();
+  }
+  line(d.key, d.color);
+  if(d.second) line(d.second, d.color2);
+  const last = samples[samples.length-1];
+  const lab = `${(last[d.key]||0).toFixed(1)} ${d.unit}` + (d.second?` / ${(last[d.second]||0).toFixed(1)} ${d.unit}`:'');
+  $('hv'+i).textContent = lab + `  (max ${mx.toFixed(mx<10?1:0)})`;
+}
+function drawHistory(){
+  if(!showHist) return;
+  if(!histBuilt) buildHistDom();
+  HIST_DEFS.forEach((d,i)=>drawHistOne(i, d, histSamples));
+}
+setInterval(async ()=>{
+  if(!showHist) return;
+  try{ const r = await fetch(api('/api/history'), {cache:'no-store'}); const j = await r.json(); histSamples = j.samples||[]; drawHistory(); }catch(e){}
+}, 2000);
+window.addEventListener('resize', ()=>{ if(showHist) drawHistory(); drawCpu(); });
+
+if(location.hash.indexOf('p')>=0) $('btnP').click();
+if(location.hash.indexOf('j')>=0) $('btnJ').click();
+if(location.hash.indexOf('hist')>=0 || location.hash.indexOf('w')>=0) $('btnW').click();
+tick();
+</script>
+</body>
+</html>

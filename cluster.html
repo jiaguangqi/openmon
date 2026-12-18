@@ -1,0 +1,757 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Cache-Control" content="no-store, no-cache, must-revalidate">
+<meta http-equiv="Pragma" content="no-cache">
+<title>openmon · 集群监控窗口（1000 节点）</title>
+<style>
+:root{
+  --bg:#eef0f3; --panel:#ffffff; --line:#c7ccd4; --text:#1d232a; --dim:#666f7a;
+  --cpu-all:#00e000; --cpu-eff:#7dff5a; --cpu-sywa:#8b0000;
+  --mem:#d6d600; --membw:#7a7a00; --swap:#ff0000;
+  --disk-r:#ff8c00; --disk-w:#1e90ff;
+  --net-s:#ff00ff; --net-r:#00e0e8;
+}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--text);font:12px/1.45 "Menlo","Consolas","PingFang SC","Microsoft YaHei",sans-serif;display:flex;flex-direction:column;overflow:hidden}
+header{display:flex;align-items:center;gap:12px;padding:8px 14px;background:#fff;border-bottom:1px solid var(--line);flex-wrap:wrap}
+header h1{font-size:14px;margin:0;font-weight:600;letter-spacing:.3px;white-space:nowrap;color:#111;display:flex;align-items:center;gap:7px}
+header h1 .logo{display:inline-block;width:16px;height:16px;border-radius:3px;background:#1e6fd9;position:relative}
+header h1 .logo::after{content:"";position:absolute;left:3px;top:3px;right:3px;bottom:3px;background:linear-gradient(#00e000 0 55%,#000 55%);border-radius:1px}
+header .meta{color:var(--dim);font-size:11px;white-space:nowrap}
+.spacer{flex:1}
+.summary-bar{display:flex;align-items:center;padding:4px 14px;background:#fafbfc;border-bottom:1px solid var(--line)}
+.summary{display:flex;gap:14px;flex-wrap:wrap;font-size:11px}
+.summary b{font-size:13px}
+.summary .k{color:var(--dim);margin-right:3px}
+.warn{color:#b06a00}.crit{color:#d00000}.ok{color:#0a8a2a}
+.toolbar{display:flex;align-items:center;gap:8px;padding:6px 14px;background:#f7f8fa;border-bottom:1px solid var(--line);flex-wrap:wrap;font-size:12px}
+.toolbar input,.toolbar select{background:#fff;border:1px solid var(--line);color:var(--text);padding:3px 7px;border-radius:3px;font:inherit;font-size:11px}
+.toolbar input{width:150px}
+.btn{border:1px solid var(--line);background:#fff;color:var(--text);padding:4px 10px;border-radius:3px;cursor:pointer;font:inherit;font-size:11px}
+.btn:hover{background:#eaf2fc;border-color:#7aa7dd}
+.btn.on{background:#d6e8ff;border-color:#4a90d9;color:#0b4f9c}
+#stage{position:relative;flex:1;min-height:0;background:#fff}
+canvas{display:block;width:100%;height:100%;cursor:grab}
+canvas.dragging{cursor:grabbing}
+
+/* 悬停大图 */
+#hoverCard{position:absolute;display:none;width:424px;background:#fff;border:1px solid #8f99a4;border-radius:4px;padding:10px 12px 9px;z-index:8;pointer-events:none;box-shadow:0 12px 30px rgba(0,0,0,.3)}
+#hoverCard .hc-head{display:flex;align-items:center;gap:8px;margin-bottom:6px;font-size:13px;font-weight:600;color:#111}
+#hoverCard .hc-head .hc-badge{font-size:11px;font-weight:400}
+#hoverCard .hc-head .hc-type{margin-left:auto;color:var(--dim);font-size:11px;font-weight:400}
+#hoverCard canvas{width:396px;height:285px;display:block;background:#000;border:2px solid #8c8c8c;cursor:default}
+#hoverCard .hc-grid{display:grid;grid-template-columns:1fr 1fr;gap:2px 16px;margin-top:8px;font-size:11px}
+#hoverCard .hc-grid div{display:flex;justify-content:space-between;border-bottom:1px solid #e3e6ea;padding:1px 0}
+#hoverCard .hc-grid span:first-child{color:var(--dim)}
+#hoverCard .hc-grid span:last-child{color:#111}
+
+#drawer{position:absolute;right:10px;top:10px;width:300px;background:#fff;border:1px solid #8f99a4;border-radius:4px;padding:10px 12px;display:none;z-index:9;box-shadow:0 8px 24px rgba(0,0,0,.2)}
+#drawer h3{margin:0 0 6px;font-size:13px;display:flex;align-items:center;gap:6px;color:#111}
+#drawer table{width:100%;border-collapse:collapse;font-size:11px}
+#drawer td{padding:2px 2px;border-bottom:1px solid #e6e9ed}
+#drawer td:last-child{text-align:right;color:#111}
+#drawer .x{cursor:pointer;color:var(--dim);margin-left:auto;font-size:14px}
+#drawer a{color:#1a66c9}
+footer{display:flex;align-items:center;gap:13px;padding:5px 14px;background:#fff;border-top:1px solid var(--line);color:#333;font-size:11px;flex-wrap:wrap}
+footer .sw{width:14px;height:4px;display:inline-block;margin-right:5px;vertical-align:2px}
+</style>
+</head>
+<body>
+<header>
+  <h1><span class="logo"></span>Openmon 旗舰版 <span style="color:#666f7a;font-weight:400">· 集群监控窗口（openmon）</span></h1>
+  <span class="meta" id="clusterMeta">-</span>
+  <div class="spacer"></div>
+  <a class="btn" href="/node" style="text-decoration:none">单节点窗口</a>
+</header>
+<div class="summary-bar"><div class="summary" id="summary"></div></div>
+
+<div class="toolbar">
+  <span style="color:var(--dim)">筛选</span>
+  <button class="btn on" data-filter="all">全部</button>
+  <button class="btn" data-filter="abnormal">异常</button>
+  <button class="btn" data-filter="busy">高负载</button>
+  <button class="btn" data-filter="idle">空闲</button>
+  <button class="btn" data-filter="offline">离线</button>
+  <span style="color:var(--dim);margin-left:6px">排序</span>
+  <select id="sortSel">
+    <option value="name">节点编号</option>
+    <option value="cpu">CPU 使用率</option>
+    <option value="mem">内存使用率</option>
+    <option value="disk">磁盘速率</option>
+    <option value="jobs">作业数</option>
+  </select>
+  <input id="search" placeholder="搜索节点名…">
+  <span class="spacer"></span>
+  <span id="viewInfo" style="color:var(--dim)"></span>
+  <button class="btn" id="zoomOut">−</button>
+  <button class="btn" id="zoomIn">＋</button>
+  <button class="btn" id="fitBtn">适应窗口</button>
+  <button class="btn" id="pauseBtn">暂停刷新</button>
+</div>
+
+<div id="stage">
+  <canvas id="wall"></canvas>
+  <div id="hoverCard">
+    <div class="hc-head"><span id="hcName">-</span><span class="hc-badge" id="hcBadge"></span><span class="hc-type" id="hcType"></span></div>
+    <canvas id="hcCanvas"></canvas>
+    <div class="hc-grid" id="hcGrid"></div>
+  </div>
+  <div id="drawer"></div>
+</div>
+
+<footer>
+  <span><i class="sw" style="background:var(--cpu-all)"></i>CPU(all)%</span>
+  <span><i class="sw" style="background:var(--cpu-eff)"></i>Gflops%</span>
+  <span><i class="sw" style="background:var(--cpu-sywa)"></i>CPU(syswa)%</span>
+  <span><i class="sw" style="background:var(--mem)"></i>Memory%</span>
+  <span><i class="sw" style="background:var(--membw)"></i>MemRW</span>
+  <span><i class="sw" style="background:var(--swap)"></i>Swap%</span>
+  <span><i class="sw" style="background:var(--net-s)"></i>Net Send</span>
+  <span><i class="sw" style="background:var(--net-r)"></i>Net Recv</span>
+  <span><i class="sw" style="background:var(--disk-r)"></i>Disk Read</span>
+  <span><i class="sw" style="background:var(--disk-w)"></i>Disk Write</span>
+  <span><i class="sw" style="background:#c000c0"></i>IB Send</span>
+  <span><i class="sw" style="background:#009999"></i>IB Recv</span>
+  <span><i class="sw" style="background:#d40000"></i>离线/异常</span>
+  <span style="margin-left:auto;color:#666f7a">悬停看节点大图 · 滚轮缩放 · 拖拽平移 · 双击适应 · 单击打开详情</span>
+</footer>
+
+<script>
+const TW = 128, TH = 92;             // 世界坐标下单体窗口基准尺寸
+const canvas = document.getElementById('wall');
+const stage = document.getElementById('stage');
+const ctx = canvas.getContext('2d');
+const hoverCard = document.getElementById('hoverCard');
+const hcCanvas = document.getElementById('hcCanvas');
+const drawer = document.getElementById('drawer');
+
+let allNodes = [], viewNodes = [];
+let scale = 1, tx = 0, ty = 0, fitScale = 1, cols = 1;
+let filter = 'all', sortKey = 'name', query = '';
+let dirty = true, paused = false;
+let hoverIdx = -1, hoverName = '', selectedName = null;
+let drag = null; // {x,y,tx,ty,moved}
+let dpr = 1, cw = 0, ch = 0;
+
+/* ---------------- 数据 ---------------- */
+function isAbnormal(n){
+  return n.state === 'offline' || n.mem > 90 || n.swap > 0 || n.cpu > 95;
+}
+function applyFilter(resetView){
+  let arr = allNodes.filter(n=>{
+    if(query && n.name.toLowerCase().indexOf(query.toLowerCase()) < 0) return false;
+    if(filter === 'all') return true;
+    if(filter === 'abnormal') return isAbnormal(n);
+    if(filter === 'busy') return n.state !== 'offline' && n.cpu > 60;
+    if(filter === 'idle') return n.state !== 'offline' && n.cpu <= 5;
+    if(filter === 'offline') return n.state === 'offline';
+    return true;
+  });
+  const key = sortKey;
+  arr.sort((a,b)=>{
+    if(key === 'name') return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+    if(key === 'cpu') return b.cpu - a.cpu;
+    if(key === 'mem') return b.mem - a.mem;
+    if(key === 'disk') return (b.disk_r + b.disk_w) - (a.disk_r + a.disk_w);
+    if(key === 'jobs') return (b.jobs||0) - (a.jobs||0);
+    return 0;
+  });
+  viewNodes = arr;
+  // 悬停节点在刷新后重新定位
+  if(hoverName){
+    hoverIdx = viewNodes.findIndex(x=>x.name === hoverName);
+    if(hoverIdx < 0){ hoverIdx = -1; hoverName = ''; hoverCard.style.display = 'none'; }
+  }
+  computeLayout(!!resetView);
+  updateSummary();
+}
+
+function computeLayout(reset){
+  const W = stage.clientWidth, H = stage.clientHeight;
+  const n = Math.max(1, viewNodes.length);
+  const M = 10;                      // 左上留白（CSS px）
+  const BASE = 2.5;                  // 基准瓦片大小：128*2.5 = 320 CSS px 宽，始终左上角起排
+  // 每行列数：按窗口宽度能放下多少列（自适应窗口宽度）；节点很多时再增加列数，保证一屏可见
+  const byWidth = Math.max(1, Math.floor((W - 2*M) / (TW * BASE)));
+  const sqrtCols = Math.max(1, Math.round(Math.sqrt(n * W / H * (TH / TW))));
+  cols = Math.min(n, Math.max(byWidth, sqrtCols));
+  const rows = Math.ceil(n / cols);
+  fitScale = Math.min(BASE, (W - 2*M) / (cols * TW), (H - 2*M) / (rows * TH));
+  if(reset || !isFinite(scale)) scale = fitScale;
+  if(reset){ tx = M; ty = M; }       // 永远从左上角开始，依次向右、换行向下
+  dirty = true;
+}
+
+function updateSummary(){
+  const nodes = allNodes;
+  const online = nodes.filter(n=>n.state !== 'offline');
+  const jobs = nodes.filter(n=>(n.jobs||0) > 0).length;
+  const offline = nodes.length - online.length;
+  const abn = nodes.filter(isAbnormal).length;
+  const avg = (arr, f)=> arr.length ? arr.reduce((s,x)=>s+f(x),0)/arr.length : 0;
+  const avgCpu = avg(online, n=>n.cpu), avgMem = avg(online, n=>n.mem);
+  const sumDisk = online.reduce((s,n)=>s+(n.disk_r||0)+(n.disk_w||0),0);
+  const sumNet = online.reduce((s,n)=>s+(n.net_r||0)+(n.net_s||0),0);
+  const sumIb = online.reduce((s,n)=>s+(n.ib_r||0)+(n.ib_s||0),0);
+  document.getElementById('summary').innerHTML =
+    `<span><span class="k">节点</span><b>${nodes.length}</b></span>` +
+    `<span><span class="k">在线</span><b class="ok">${online.length}</b></span>` +
+    `<span><span class="k">离线</span><b class="${offline?'crit':''}">${offline}</b></span>` +
+    `<span><span class="k">异常</span><b class="${abn?'warn':''}">${abn}</b></span>` +
+    `<span><span class="k">CPU 均值</span><b>${avgCpu.toFixed(1)}%</b></span>` +
+    `<span><span class="k">内存均值</span><b>${avgMem.toFixed(1)}%</b></span>` +
+    `<span><span class="k">磁盘合计</span><b>${sumDisk.toFixed(0)} MB/s</b></span>` +
+    `<span><span class="k">网络合计</span><b>${sumNet.toFixed(0)} MB/s</b></span>` +
+    `<span><span class="k">IB 合计</span><b>${sumIb.toFixed(0)} MB/s</b></span>` +
+    `<span><span class="k">作业节点</span><b>${jobs}</b> (${nodes.length?(jobs*100/nodes.length).toFixed(0):0}%)</span>`;
+}
+
+/* ---------------- 单体窗口绘制（全部使用 device px 坐标） ----------------
+   细节分级按瓦片的设备像素宽度 w 自适应：
+     w < 55    : 热块（一屏 1000 节点全览）
+     w >= 55   : 色块布局（无文字）
+     w >= 110  : 显示节点名
+     w >= 220  : 顶部显示 CPU/MEM 数值
+     w >= 440  : 各色块内显示完整数值（等同于 Openmon 单体窗口）
+   dpr 随浏览器页面缩放增大（页面放大时 dpr 变大），所以放大后瓦片自动升级细节。
+--------------------------------------------------------------------------- */
+function vfill(g, x, y, w, h, pct, color, bg){
+  g.fillStyle = bg || '#000'; g.fillRect(x, y, w, h);
+  const fh = h * Math.max(0, Math.min(100, pct||0)) / 100;
+  if(fh > 0.4){ g.fillStyle = color; g.fillRect(x, y + h - fh, w, fh); }
+}
+function hfill(g, x, y, w, h, pct, color, bg){
+  g.fillStyle = bg || '#000'; g.fillRect(x, y, w, h);
+  const fw = w * Math.max(0, Math.min(100, pct||0)) / 100;
+  if(fw > 0.4){ g.fillStyle = color; g.fillRect(x, y, fw, h); }
+}
+function label(g, text, x, y, size, color, align){
+  g.font = size + 'px Menlo,Consolas,monospace';
+  g.textAlign = align || 'left'; g.textBaseline = 'alphabetic';
+  g.fillStyle = color; g.fillText(text, x, y);
+}
+function clipText(g, text, bx, by, bw, bh, x, y, size, color, align){
+  if(bw <= 2 || bh <= 2) return;
+  g.save();
+  g.beginPath(); g.rect(bx, by, bw, bh); g.clip();
+  let fs = size;
+  g.font = fs + 'px Menlo,Consolas,monospace';
+  const tw = g.measureText(text).width;
+  const maxW = bw - 4;
+  if(tw > maxW && maxW > 0){ fs = Math.max(size * 0.62, fs * maxW / tw); }
+  g.font = fs + 'px Menlo,Consolas,monospace';
+  g.textAlign = align || 'left'; g.textBaseline = 'alphabetic';
+  g.fillStyle = color; g.fillText(text, x, y);
+  g.restore();
+}
+
+function dashBox(g, x, y, w, h, u, color){
+  g.save();
+  g.setLineDash([3.2*u, 2.6*u]);
+  g.lineWidth = Math.max(1, 1.1*u);
+  g.strokeStyle = color || 'rgba(170,200,230,0.8)';
+  g.strokeRect(x + 0.5, y + 0.5, Math.max(0, w - 1), Math.max(0, h - 1));
+  g.restore();
+}
+function paintNode(g, n, x, y, w, h, opt){
+  opt = opt || {};
+  const u = opt.ui || 1;
+  const ts = Math.max(u * 0.4, w / 320);   // 文字/标签缩放：随瓦片尺寸等比变化（缩放页面时文字一起变）
+  const pad = Math.max(0.6, w * 0.014);
+  const lvl = opt.level !== undefined ? opt.level : (w < 55 ? 0 : (w < 110 ? 1 : (w < 220 ? 2 : (w < 380 ? 3 : 4))));
+  const offline = n.state === 'offline';
+  const C = {
+    cpuAll:'#00e000', sywa:'#8b0000', swap:'#ff0000', membw:'#7a7a00', mem:'#d6d600',
+    diskR:'#ff8c00', diskW:'#1e90ff', netS:'#ff00ff', ibS:'#c000c0', netR:'#00e0e8', ibR:'#009999'
+  };
+
+  if(offline){
+    // Openmon 风格：离线/异常节点整块红底 + 黑色窗格剪影
+    g.fillStyle = '#d40000'; g.fillRect(x, y, w, h);
+    g.fillStyle = 'rgba(0,0,0,.55)';
+    const bx = x + w*0.12, by0 = y + h*0.18, bw = w*0.76, bh = h*0.52;
+    g.fillRect(bx, by0, bw, bh);
+    g.fillStyle = 'rgba(255,255,255,.22)';
+    g.fillStyle = 'rgba(255,80,80,.55)';
+    const nb = Math.max(4, Math.floor(bw / 9));
+    for(let i=0;i<nb;i++){
+      const hh = bh * (0.25 + 0.65*Math.abs(Math.sin(i*1.7 + (n.name.charCodeAt(n.name.length-1)||0))));
+      g.fillRect(bx + i*(bw/nb) + 1, by0 + bh - hh, Math.max(1, bw/nb - 2), hh);
+    }
+    if(lvl >= 1){
+      if(lvl >= 2){
+        const fsName = Math.max(11*ts, Math.min(16*ts, w * 0.09, h * 0.11));
+        g.font = fsName + 'px Menlo,Consolas,monospace';
+        g.textAlign = 'center'; g.textBaseline = 'alphabetic';
+        g.fillStyle = '#ffffff';
+        g.fillText(n.name, x + w/2, y + h - Math.max(4*u, h*0.055));
+      }
+      if(lvl >= 3){
+        const fsO = Math.max(8*ts, Math.min(10*ts, w * 0.03));
+        g.font = fsO + 'px Menlo,Consolas,monospace';
+        g.textAlign = 'center'; g.fillStyle = 'rgba(255,255,255,.9)';
+        g.fillText('OFFLINE', x + w/2, y + h*0.16);
+      }
+    }
+  } else if(lvl === 0){
+    // 热块（一屏 1000 节点全览）
+    g.fillStyle = '#000'; g.fillRect(x, y, w, h);
+    const ix = x + pad, iy = y + pad, iw = w - 2*pad, ih = h - 2*pad;
+    const cpuH = ih * Math.min(100, n.cpu) / 100;
+    g.fillStyle = C.cpuAll; g.fillRect(ix, iy + ih - cpuH, iw, cpuH);
+    const sywaH = Math.min(cpuH, ih * Math.min(100, n.sywa||0) / 100);
+    if(sywaH > 0.5){ g.fillStyle = C.sywa; g.fillRect(ix, iy + ih - sywaH, iw, sywaH); }
+    const mh = Math.max(1.5, ih * 0.045);
+    g.fillStyle = '#111'; g.fillRect(ix, iy, iw, mh);
+    g.fillStyle = C.mem; g.fillRect(ix, iy, iw * Math.min(100, n.mem) / 100, mh);
+    const nw = Math.max(1.5, iw * 0.06);
+    const netH = ih * Math.min(100, Math.max(n.net_r||0, n.net_s||0) / 120 * 100) / 100;
+    g.fillStyle = C.netR; g.fillRect(ix + iw - nw, iy + ih - netH, nw, netH);
+    if((n.swap||0) > 0){ g.fillStyle = C.swap; g.fillRect(ix, iy + ih - Math.max(1, ih*0.035), Math.max(2, iw*0.14), Math.max(1, ih*0.035)); }
+  } else {
+    // Openmon 单体窗口：黑底 + 纯色色块 + 底部居中节点名
+    g.fillStyle = '#000'; g.fillRect(x, y, w, h);
+    const ix = x + pad, iy = y + pad, iw = w - 2*pad, ih = h - 2*pad;
+    const nameH = lvl >= 2 ? Math.max(11*ts, Math.min(19*ts, h * 0.12)) : 0;
+    const by = iy, bh = ih - nameH;
+    const gap = Math.max(1, w * 0.014);
+    const bottomH = bh * 0.20;
+    const mainH = bh - bottomH - gap;
+    const wL = iw * 0.23, wR = iw * 0.19;
+    const wC = iw - wL - wR - 2*gap;
+
+    // 左列：SWAP 实时 / SWAP / 内存读 / 内存写 / 内存使用
+    const lx = ix;
+    const h1 = mainH * 0.09, h2 = mainH * 0.09, h3 = mainH * 0.26, h4 = mainH * 0.26;
+    const h5 = mainH - h1 - h2 - h3 - h4 - 2*gap;
+    let ly = by;
+    vfill(g, lx, ly, wL, h1, n.swap, C.swap); ly += h1 + gap/2;
+    vfill(g, lx, ly, wL, h2, n.swap, C.swap); ly += h2 + gap/2;
+    vfill(g, lx, ly, wL, h3, (n.mem_r||0) / 1024, C.membw); ly += h3 + gap/2;
+    vfill(g, lx, ly, wL, h4, (n.mem_w||0) / 1024, C.membw); ly += h4 + gap/2;
+    vfill(g, lx, ly, wL, h5, n.mem, C.mem);
+    {
+      let dyL = by;
+      [h1, h2, h3, h4, h5].forEach(hh=>{
+        dashBox(g, lx, dyL, wL, hh, ts);
+        dyL += hh + gap/2;
+      });
+    }
+    if(lvl >= 4){
+      const fs = Math.max(9*ts, Math.min(12*ts, w * 0.026));
+      const fm = Math.max(8*ts, Math.min(10.5*ts, w * 0.02));
+      const y1 = by, y2 = y1 + h1 + gap/2, y3 = y2 + h2 + gap/2, y4 = y3 + h3 + gap/2, y5 = y4 + h4 + gap/2;
+      if(h1 >= fm*1.3) clipText(g, `SWAP ${n.swap.toFixed(0)}%`, lx, y1, wL, h1, lx + 2*u, y1 + h1 - fm*0.3, fm, '#ffd0d0');
+      if(h2 >= fm*1.3) clipText(g, `SWAP ${n.swap.toFixed(0)}%`, lx, y2, wL, h2, lx + 2*u, y2 + h2 - fm*0.3, fm, '#ffd0d0');
+      if(h3 >= fm*1.3) clipText(g, `读 ${(n.mem_r||0).toFixed(0)}`, lx, y3, wL, h3, lx + 2*u, y3 + h3 - fm*0.3, fm, '#f0f0a0');
+      if(h4 >= fm*1.3) clipText(g, `写 ${(n.mem_w||0).toFixed(0)}`, lx, y4, wL, h4, lx + 2*u, y4 + h4 - fm*0.3, fm, '#f0f0a0');
+      if(h5 >= fs*1.4) clipText(g, `内存 ${n.mem.toFixed(1)}%`, lx, y5, wL, h5, lx + 2*u, y5 + h5 - fs*0.35, fs, '#1a1600');
+    }
+
+    // 中间：每核 CPU（多少核 = 多少列；红=CPUSYWA，绿=CPU ALL）
+    const cx0 = ix + wL + gap;
+    g.fillStyle = '#000'; g.fillRect(cx0, by, wC, mainH);
+    const hist = (n.hist && n.hist.length) ? n.hist : [n.cpu];
+    const hasCores = !!(n.cores && n.cores.length && lvl >= 2);
+    const bars = hasCores ? n.cores : (lvl === 1 ? [n.cpu] : hist.slice(-20));
+    const bw = wC / bars.length;
+    const sywaRatio = n.cpu > 0 ? Math.min(1, (n.sywa||0) / n.cpu) : 0;
+    for(let i=0;i<bars.length;i++){
+      const v = Math.max(0, Math.min(100, bars[i]||0));
+      const sy = hasCores && n.core_sywa ? Math.min(v, n.core_sywa[i]||0) : v * sywaRatio;
+      const bhPx = mainH * v / 100;
+      const sywaH = mainH * sy / 100;
+      const bx = cx0 + i * bw;
+      const inb = Math.max(0.7, bw * 0.10);
+      // 每核浅色底柱：空闲核也清晰可见
+      g.fillStyle = 'rgba(170,195,220,0.15)';
+      g.fillRect(bx + inb, by + 1, Math.max(1, bw - inb*2), mainH - 1);
+      if(bhPx - sywaH > 0.4){
+        g.fillStyle = C.cpuAll;
+        g.fillRect(bx + inb, by + mainH - bhPx, Math.max(1, bw - inb*2), bhPx - sywaH);
+      }
+      if(sywaH > 0.4){
+        g.fillStyle = C.sywa;
+        g.fillRect(bx + inb, by + mainH - sywaH, Math.max(1, bw - inb*2), sywaH);
+      }
+    }
+    dashBox(g, cx0, by, wC, mainH, ts);
+    if(lvl >= 4){
+      const fs = Math.max(9*ts, Math.min(12*ts, w * 0.026));
+      const nc = (n.ncores || (n.cores && n.cores.length) || 0);
+      const lines = [
+        [`CPU ALL ${n.cpu.toFixed(1)}%  (${nc} 核)`, '#66ff66'],
+        [`SYWA ${(n.sywa||0).toFixed(1)}%`, '#ffb0b0'],
+        ['有效计算 N/A', '#c0c0c0']
+      ];
+      g.font = fs + 'px Menlo,Consolas,monospace';
+      let maxW = 0;
+      lines.forEach(l=>{ maxW = Math.max(maxW, g.measureText(l[0]).width); });
+      const boxW = Math.min(wC - 4*u, maxW + 8*ts), boxH = fs*3.3 + 6*u;
+      g.fillStyle = 'rgba(0,0,0,.78)';
+      g.fillRect(cx0 + 2*u, by + 2*u, boxW, boxH);
+      lines.forEach((l, i)=>{
+        clipText(g, l[0], cx0 + 2*u, by + 2*u, boxW, boxH, cx0 + 6*u, by + 2*u + fs*1.05 + i*fs*1.15, fs, l[1]);
+      });
+    }
+
+    // 右列：网络发 / IB 发 / 网络收 / IB 收
+    const rx = ix + wL + wC + 2*gap;
+    const rh = (mainH - 3*gap/2) / 4;
+    const ry1 = by, ry2 = ry1 + rh + gap/2, ry3 = ry2 + rh + gap/2, ry4 = ry3 + rh + gap/2;
+    vfill(g, rx, ry1, wR, rh, n.net_s / 120 * 100, C.netS);
+    vfill(g, rx, ry2, wR, rh, n.ib_s / 1500 * 100, C.ibS);
+    vfill(g, rx, ry3, wR, rh, n.net_r / 120 * 100, C.netR);
+    vfill(g, rx, ry4, wR, rh, n.ib_r / 1500 * 100, C.ibR);
+    [ry1, ry2, ry3, ry4].forEach(yy=> dashBox(g, rx, yy, wR, rh, ts));
+    if(lvl >= 4){
+      const fm = Math.max(8*ts, Math.min(10.5*ts, w * 0.02));
+      if(rh >= fm*1.3){
+        clipText(g, `发 ${(n.net_s||0).toFixed(2)}`, rx, ry1, wR, rh, rx + 2*u, ry1 + rh - fm*0.3, fm, '#ffd0ff');
+        clipText(g, `IB发 ${(n.ib_s||0).toFixed(0)}`, rx, ry2, wR, rh, rx + 2*u, ry2 + rh - fm*0.3, fm, '#e6c8e6');
+        clipText(g, `收 ${(n.net_r||0).toFixed(2)}`, rx, ry3, wR, rh, rx + 2*u, ry3 + rh - fm*0.3, fm, '#c8fbff');
+        clipText(g, `IB收 ${(n.ib_r||0).toFixed(0)}`, rx, ry4, wR, rh, rx + 2*u, ry4 + rh - fm*0.3, fm, '#b8e8ee');
+      }
+    }
+
+    // 底部 2x2：左=磁盘读/NFS 读，右=磁盘写/NFS 写（与 Openmon 图一致）
+    const dy = by + mainH + gap;
+    const bw2 = (iw - gap) / 2, bh2 = (bottomH - gap/2) / 2;
+    const dxL = ix, dxR = ix + bw2 + gap;
+    const dy2 = dy + bh2 + gap/2;
+    hfill(g, dxL, dy, bw2, bh2, n.disk_r / 100 * 100, C.diskR);
+    hfill(g, dxL, dy2, bw2, bh2, 0, C.diskR);
+    hfill(g, dxR, dy, bw2, bh2, n.disk_w / 100 * 100, C.diskW);
+    hfill(g, dxR, dy2, bw2, bh2, 0, C.diskW);
+    dashBox(g, dxL, dy, bw2, bh2, ts); dashBox(g, dxL, dy2, bw2, bh2, ts);
+    dashBox(g, dxR, dy, bw2, bh2, ts); dashBox(g, dxR, dy2, bw2, bh2, ts);
+    if(lvl >= 4){
+      const fm = Math.max(8*ts, Math.min(10.5*ts, w * 0.02));
+      if(bh2 >= fm*1.3){
+        clipText(g, `磁盘读 ${(n.disk_r||0).toFixed(1)} MB/s`, dxL, dy, bw2, bh2, dxL + 3*u, dy + bh2 - fm*0.3, fm, '#ffe0b8');
+        clipText(g, 'NFS 读 0.0 MB/s', dxL, dy2, bw2, bh2, dxL + 3*u, dy2 + bh2 - fm*0.3, fm, '#ffe0b8');
+        clipText(g, `磁盘写 ${(n.disk_w||0).toFixed(1)} MB/s`, dxR, dy, bw2, bh2, dxR + 3*u, dy + bh2 - fm*0.3, fm, '#c8e4ff');
+        clipText(g, 'NFS 写 0.0 MB/s', dxR, dy2, bw2, bh2, dxR + 3*u, dy2 + bh2 - fm*0.3, fm, '#c8e4ff');
+      }
+    }
+
+    // 节点名：底部居中白字（Openmon 风格）
+    if(lvl >= 2){
+      const fsName = Math.max(11*ts, Math.min(15*ts, nameH * 0.72, w * 0.09));
+      g.font = fsName + 'px Menlo,Consolas,monospace';
+      g.textAlign = 'center'; g.textBaseline = 'alphabetic';
+      g.fillStyle = '#ffffff';
+      g.fillText(n.name, ix + iw/2, by + bh + nameH * 0.80);
+      g.textAlign = 'left';
+    }
+    // 底部条右侧紧凑数值（lvl>=3，与居中节点名错开）
+    if(lvl >= 3){
+      const numText = `CPU ${n.cpu.toFixed(0)}%  SYWA ${(n.sywa||0).toFixed(0)}%  MEM ${n.mem.toFixed(0)}%`;
+      g.font = Math.max(11*ts, Math.min(15*ts, nameH * 0.72, w * 0.09)) + 'px Menlo,Consolas,monospace';
+      const nameW = g.measureText(n.name).width;
+      let fs = Math.max(8.5*ts, Math.min(10*ts, nameH * 0.62));
+      g.font = fs + 'px Menlo,Consolas,monospace';
+      let tw = g.measureText(numText).width;
+      const avail = (iw - nameW) / 2 - 8*ts;
+      if(tw > avail && avail > 2*u){
+        fs = Math.max(7*ts, fs * avail / tw);
+        g.font = fs + 'px Menlo,Consolas,monospace';
+        tw = g.measureText(numText).width;
+      }
+      if(avail > 16*ts && tw <= avail + 0.5){
+        g.textAlign = 'right'; g.textBaseline = 'alphabetic';
+        g.fillStyle = '#cfd6dd';
+        g.fillText(numText, ix + iw - u, by + bh + nameH * 0.80);
+        g.textAlign = 'left';
+      }
+    }
+  }
+
+  // 灰色外框（Openmon 瓦片边框）；悬停蓝 / 选中绿
+  g.save();
+  const fw = Math.max(1.2, Math.min(w, h) * 0.022);
+  if(opt.hovered){ g.strokeStyle = '#1e6fd9'; g.lineWidth = Math.max(fw*1.7, 2); }
+  else if(opt.selected){ g.strokeStyle = '#0a8a2a'; g.lineWidth = Math.max(fw*1.5, 1.8); }
+  else { g.strokeStyle = '#8c8c8c'; g.lineWidth = fw; }
+  g.strokeRect(x + g.lineWidth/2, y + g.lineWidth/2, w - g.lineWidth, h - g.lineWidth);
+  g.restore();
+}
+
+/* ---------------- 画面 ---------------- */
+function resize(){
+  const wasFit = !isFinite(scale) || Math.abs(scale - fitScale) < 1e-6;
+  dpr = window.devicePixelRatio || 1;
+  cw = stage.clientWidth; ch = stage.clientHeight;
+  canvas.width = Math.round(cw * dpr); canvas.height = Math.round(ch * dpr);
+  computeLayout(wasFit);
+  dirty = true;
+}
+
+function draw(){
+  dirty = false;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  const tw = TW * scale, th = TH * scale; // CSS px
+  if(tw < 1 || th < 1) return;
+  const n = viewNodes.length;
+  if(!n){
+    label(ctx, '没有符合条件的节点', 20*dpr, 30*dpr, 14*dpr, '#666f7a');
+    return;
+  }
+  const rows = Math.ceil(n / cols);
+  const c0 = Math.max(0, Math.floor(-tx / tw) - 1);
+  const c1 = Math.min(cols - 1, Math.floor((cw - tx) / tw) + 1);
+  const r0 = Math.max(0, Math.floor(-ty / th) - 1);
+  const r1 = Math.min(rows - 1, Math.floor((ch - ty) / th) + 1);
+  for(let r = r0; r <= r1; r++){
+    for(let c = c0; c <= c1; c++){
+      const idx = r * cols + c;
+      if(idx >= n) break;
+      const nd = viewNodes[idx];
+      const xD = (tx + c * tw) * dpr, yD = (ty + r * th) * dpr;
+      const tg = Math.max(2, 3 * dpr);
+      paintNode(ctx, nd, xD, yD, tw * dpr - tg, th * dpr - tg, {
+        hovered: idx === hoverIdx,
+        selected: nd.name === selectedName,
+        ui: dpr
+      });
+    }
+  }
+  // HUD
+  label(ctx, `${viewNodes.length} / ${allNodes.length} 节点 · 每行 ${cols} 个 · 缩放 ${(scale / fitScale).toFixed(1)}x`, 10*dpr, (ch - 8)*dpr, 11*dpr, 'rgba(90,100,110,.9)');
+  document.getElementById('viewInfo').textContent = `${viewNodes.length}/${allNodes.length} · ${cols}列`;
+}
+
+/* ---------------- 悬停大图 ---------------- */
+function stateText(n){
+  if(n.state === 'offline') return '<span class="crit">离线</span>';
+  if(isAbnormal(n)) return '<span class="warn">异常</span>';
+  return '<span class="ok">正常</span>';
+}
+
+function renderHoverCard(n){
+  document.getElementById('hcName').textContent = n.name + (n.real ? ' [实时]' : '');
+  document.getElementById('hcBadge').innerHTML = stateText(n);
+  document.getElementById('hcType').textContent = (n.type || '') + (n.real ? ' · real' : '') + ((n.gpu !== null && n.gpu !== undefined) ? ' · GPU ' + n.gpu.toFixed(0) + '%' : '');
+  const cdpr = window.devicePixelRatio || 1;
+  const wCSS = 396, hCSS = 285;
+  if(hcCanvas.width !== Math.round(wCSS * cdpr) || hcCanvas.height !== Math.round(hCSS * cdpr)){
+    hcCanvas.width = Math.round(wCSS * cdpr); hcCanvas.height = Math.round(hCSS * cdpr);
+  }
+  const g = hcCanvas.getContext('2d');
+  g.setTransform(1, 0, 0, 1, 0, 0);
+  g.fillStyle = '#000'; g.fillRect(0, 0, hcCanvas.width, hcCanvas.height);
+  paintNode(g, n, 0, 0, hcCanvas.width, hcCanvas.height, {level: 4, ui: cdpr});
+
+  const rows = [
+    ['CPU ALL / SYWA', n.cpu.toFixed(1) + '% / ' + (n.sywa||0).toFixed(1) + '%'],
+    ['内存 / SWAP', n.mem.toFixed(1) + '% / ' + (n.swap||0).toFixed(1) + '%'],
+    ['内存读 / 写', (n.mem_r||0).toFixed(1) + ' / ' + (n.mem_w||0).toFixed(1) + ' MB/s'],
+    ['磁盘读 / 写', (n.disk_r||0).toFixed(2) + ' / ' + (n.disk_w||0).toFixed(2) + ' MB/s'],
+    ['网络收 / 发', (n.net_r||0).toFixed(2) + ' / ' + (n.net_s||0).toFixed(2) + ' MB/s'],
+    ['IB 收 / 发', (n.ib_r||0).toFixed(1) + ' / ' + (n.ib_s||0).toFixed(1) + ' MB/s'],
+    ['作业数', String(n.jobs || 0)],
+    ['节点类型', n.type || '-'],
+  ];
+  document.getElementById('hcGrid').innerHTML = rows.map(r=>`<div><span>${r[0]}</span><span>${r[1]}</span></div>`).join('');
+}
+
+function positionHoverCard(mx, my){
+  const cwd = hoverCard.offsetWidth || 420, chd = hoverCard.offsetHeight || 460;
+  let px = mx + 20, py = my + 18;
+  if(px + cwd > cw - 4) px = mx - cwd - 20;
+  if(px < 4) px = 4;
+  if(py + chd > ch - 4) py = Math.max(4, ch - chd - 4);
+  hoverCard.style.left = px + 'px';
+  hoverCard.style.top = py + 'px';
+}
+
+function showHoverFor(idx, mx, my){
+  const n = viewNodes[idx];
+  if(!n) return;
+  hoverName = n.name;
+  renderHoverCard(n);
+  hoverCard.style.display = 'block';
+  positionHoverCard(mx, my);
+}
+function hideHover(){
+  hoverName = '';
+  hoverIdx = -1;
+  hoverCard.style.display = 'none';
+  dirty = true;
+}
+
+/* ---------------- 交互 ---------------- */
+function hitTest(mx, my){
+  const tw = TW * scale, th = TH * scale;
+  const c = Math.floor((mx - tx) / tw), r = Math.floor((my - ty) / th);
+  if(c < 0 || c >= cols || r < 0) return -1;
+  const idx = r * cols + c;
+  if(idx < 0 || idx >= viewNodes.length) return -1;
+  return idx;
+}
+
+canvas.addEventListener('mousemove', e=>{
+  const rect = canvas.getBoundingClientRect();
+  const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+  if(drag){
+    const dx = mx - drag.x, dy = my - drag.y;
+    if(Math.abs(dx) + Math.abs(dy) > 3) drag.moved = true;
+    if(drag.moved){ tx = drag.tx + dx; ty = drag.ty + dy; dirty = true; hideHover(); }
+    return;
+  }
+  const idx = hitTest(mx, my);
+  if(idx !== hoverIdx){
+    hoverIdx = idx; dirty = true;
+    if(idx >= 0) showHoverFor(idx, mx, my);
+    else hideHover();
+  } else if(idx >= 0){
+    positionHoverCard(mx, my);
+  }
+});
+canvas.addEventListener('mouseleave', ()=>{ if(!drag) hideHover(); });
+canvas.addEventListener('mousedown', e=>{
+  const rect = canvas.getBoundingClientRect();
+  drag = { x: e.clientX - rect.left, y: e.clientY - rect.top, tx: tx, ty: ty, moved: false };
+  canvas.classList.add('dragging');
+});
+window.addEventListener('mouseup', e=>{
+  if(!drag) return;
+  const moved = drag.moved; drag = null; canvas.classList.remove('dragging');
+  if(!moved){
+    const rect = canvas.getBoundingClientRect();
+    const idx = hitTest(e.clientX - rect.left, e.clientY - rect.top);
+    if(idx >= 0){ selectedName = viewNodes[idx].name; openDrawer(viewNodes[idx]); dirty = true; }
+  }
+});
+canvas.addEventListener('dblclick', ()=>{ scale = fitScale; computeLayout(true); });
+canvas.addEventListener('wheel', e=>{
+  e.preventDefault();
+  const rect = canvas.getBoundingClientRect();
+  const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+  const factor = e.deltaY < 0 ? 1.15 : 1/1.15;
+  const ns = Math.max(fitScale * 0.5, Math.min(fitScale * 8, scale * factor));
+  scale = ns;
+  tx = 10; ty = 10;          // 缩放时始终左上角对齐，不随鼠标漂移
+  dirty = true;
+  const idx = hitTest(mx, my);
+  if(idx >= 0){ hoverIdx = idx; showHoverFor(idx, mx, my); }
+  else hideHover();
+}, {passive:false});
+
+function zoomBy(f){
+  const ns = Math.max(fitScale * 0.6, Math.min(fitScale * 8, scale * f));
+  scale = ns;
+  tx = 10; ty = 10;          // 缩放时始终左上角对齐
+  dirty = true;
+}
+document.getElementById('zoomIn').onclick = ()=> zoomBy(1.25);
+document.getElementById('zoomOut').onclick = ()=> zoomBy(1/1.25);
+document.getElementById('fitBtn').onclick = ()=>{ scale = fitScale; computeLayout(true); };
+
+document.querySelectorAll('[data-filter]').forEach(b=>{
+  b.onclick = ()=>{
+    document.querySelectorAll('[data-filter]').forEach(x=>x.classList.remove('on'));
+    b.classList.add('on');
+    filter = b.dataset.filter; applyFilter(true);
+  };
+});
+document.getElementById('sortSel').onchange = e=>{ sortKey = e.target.value; applyFilter(true); };
+document.getElementById('search').oninput = e=>{ query = e.target.value.trim(); applyFilter(true); };
+let pauseBtn = document.getElementById('pauseBtn');
+pauseBtn.onclick = ()=>{ paused = !paused; pauseBtn.classList.toggle('on', paused); pauseBtn.textContent = paused ? '继续刷新' : '暂停刷新'; };
+
+/* ---------------- 详情抽屉（单击） ---------------- */
+function openDrawer(n){
+  const offline = n.state === 'offline';
+  const st = offline ? '<span class="crit">离线</span>' : (isAbnormal(n) ? '<span class="warn">异常</span>' : '<span class="ok">正常</span>');
+  drawer.innerHTML =
+    `<h3>${n.name} ${n.real?'<span style="color:#4d8bd6;font-size:11px">实时节点</span>':''} ${st}<span class="x" onclick="closeDrawer()">×</span></h3>` +
+    `<table>
+      <tr><td>类型</td><td>${n.type||'-'}</td></tr>
+      <tr><td>CPU ALL / SYWA</td><td>${n.cpu.toFixed(1)}% / ${(n.sywa||0).toFixed(1)}%</td></tr>
+      <tr><td>内存使用</td><td>${n.mem.toFixed(1)}%</td></tr>
+      <tr><td>SWAP 使用</td><td>${(n.swap||0).toFixed(1)}%</td></tr>
+      <tr><td>内存读 / 写</td><td>${(n.mem_r||0).toFixed(1)} / ${(n.mem_w||0).toFixed(1)} MB/s</td></tr>
+      <tr><td>磁盘读 / 写</td><td>${(n.disk_r||0).toFixed(2)} / ${(n.disk_w||0).toFixed(2)} MB/s</td></tr>
+      <tr><td>网络收 / 发</td><td>${(n.net_r||0).toFixed(2)} / ${(n.net_s||0).toFixed(2)} MB/s</td></tr>
+      <tr><td>IB 收 / 发</td><td>${(n.ib_r||0).toFixed(1)} / ${(n.ib_s||0).toFixed(1)} MB/s</td></tr>
+      <tr><td>GPU</td><td>${n.gpu===null||n.gpu===undefined?'-':n.gpu.toFixed(1)+'%'}</td></tr>
+      <tr><td>作业数</td><td>${n.jobs||0}</td></tr>
+    </table>` +
+    (n.real ? `<div style="margin-top:8px"><a href="/node?node=${encodeURIComponent(n.name)}" target="_blank">打开单体窗口详情 →</a></div>` : '');
+  drawer.style.display = 'block';
+}
+window.closeDrawer = ()=>{ drawer.style.display = 'none'; selectedName = null; dirty = true; };
+
+/* ---------------- 主循环 ---------------- */
+async function fetchLoop(){
+  if(!paused){
+    try{
+      const r = await fetch('/api/cluster' + (location.search.indexOf('demo=1')>=0 ? '?demo=1' : ''), {cache:'no-store'});
+      const j = await r.json();
+      allNodes = j.nodes || [];
+      document.getElementById('clusterMeta').textContent = j.cluster + ' · ' + new Date((j.ts||0)*1000).toLocaleTimeString();
+      if(firstFetch){ firstFetch = false; applyFilter(true); doFirstView(); }
+      else applyFilter(false);
+      // 若悬停中，用新数据重绘大图
+      if(hoverName && hoverIdx >= 0){
+        const n = viewNodes[hoverIdx];
+        if(n && n.name === hoverName) renderHoverCard(n);
+      }
+      if(selectedName){
+        const sn = allNodes.find(x=>x.name === selectedName);
+        if(sn) openDrawer(sn);
+      }
+      dirty = true;
+    }catch(e){ document.getElementById('clusterMeta').textContent = 'disconnected: ' + e; }
+  }
+  setTimeout(fetchLoop, 1000);
+}
+function frame(){
+  if(dirty) draw();
+  requestAnimationFrame(frame);
+}
+
+/* ---------------- 启动 ---------------- */
+window.addEventListener('resize', ()=>{
+  // 浏览器缩放/窗口尺寸变化：画布重设尺寸；scale 以 CSS px 保持不变 → 物理变大 → 设备像素宽度变大 → 细节升级
+  resize();
+});
+const qp = new URLSearchParams(location.search);
+if(qp.get('filter')){
+  const b = document.querySelector('[data-filter="'+qp.get('filter')+'"]');
+  if(b){ filter = qp.get('filter'); document.querySelectorAll('[data-filter]').forEach(x=>x.classList.remove('on')); b.classList.add('on'); }
+}
+let pendingZoom = qp.get('zoom') ? parseFloat(qp.get('zoom')) : 0;
+let pendingNode = qp.get('node') || '';
+let pendingHover = qp.get('hover') || '';
+let firstFetch = true;
+resize();
+fetchLoop();
+frame();
+
+async function doFirstView(){
+  if(pendingZoom){
+    scale = fitScale * pendingZoom;
+    tx = 10; ty = 10;
+    pendingZoom = 0; dirty = true;
+  }
+  if(pendingHover){
+    const hi = viewNodes.findIndex(x=>x.name === pendingHover);
+    if(hi >= 0){ hoverIdx = hi; showHoverFor(hi, cw*0.3, ch*0.28); dirty = true; }
+    pendingHover = '';
+  }
+  if(pendingNode){
+    const nd = viewNodes.find(x=>x.name === pendingNode);
+    if(nd){ selectedName = nd.name; openDrawer(nd); dirty = true; }
+    pendingNode = '';
+  }
+}
+</script>
+</body>
+</html>
