@@ -331,16 +331,47 @@ def _run(cmd, env=None, timeout=5):
         return ""
 
 
+def _node_in_nodelist(host, nodelist):
+    """精确判断主机是否在 Slurm nodelist 中（支持逗号分隔与 a[01-10,15] 压缩写法），
+    避免 phy10 误匹配 phy100/phy105 这类前缀相同的主机名。"""
+    for part in (nodelist or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        m = re.match(r"^(.*)\[([^\]]+)\]$", part)
+        if not m:
+            if part == host:
+                return True
+            continue
+        prefix, ranges = m.group(1), m.group(2)
+        for rg in ranges.split(","):
+            rg = rg.strip()
+            if "-" in rg:
+                a, b = rg.split("-", 1)
+                if a.isdigit() and b.isdigit():
+                    width = len(a)
+                    for i in range(int(a), int(b) + 1):
+                        if prefix + str(i).zfill(width) == host:
+                            return True
+                elif len(a) == 1 and len(b) == 1:
+                    for c in range(ord(a), ord(b) + 1):
+                        if prefix + chr(c) == host:
+                            return True
+            elif prefix + rg == host:
+                return True
+    return False
+
+
 def query_slurm_jobs(host):
     sq = "/opt/slurm/current/bin/squeue" if os.path.exists("/opt/slurm/current/bin/squeue") else "squeue"
-    out = _run([sq, "-h", "-o", "%i|%u|%j|%T|%N|%C|%l|%M|%S|%Q"])
+    out = _run([sq, "-h", "-w", host, "-o", "%i|%u|%j|%T|%N|%C|%l|%M|%S|%Q"])
     jobs = []
     for line in out.splitlines():
         parts = line.split("|")
         if len(parts) < 9:
             continue
         nodes = parts[4]
-        if host not in nodes:
+        if not _node_in_nodelist(host, nodes):
             continue
         jobs.append({
             "sched": "slurm",
