@@ -335,7 +335,7 @@ def _run(cmd, env=None, timeout=5):
 
 def _node_in_nodelist(host, nodelist):
     """精确判断主机是否在 Slurm nodelist 中（支持逗号分隔与 a[01-10,15] 压缩写法），
-    避免 phy10 误匹配 phy100/phy105 这类前缀相同的主机名。"""
+    避免 node10 误匹配 node100/node105 这类前缀相同的主机名。"""
     for part in (nodelist or "").split(","):
         part = part.strip()
         if not part:
