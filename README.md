@@ -211,3 +211,14 @@ WantedBy=multi-user.target
 - 聚合端根据 Slurm 分区节点表自动为节点分类：在 Slurm 里的为 `compute`，聚合端自身为 `master`，其余（登录/存储/IO/管理节点）为 `service`
 - 集群墙筛选栏新增「管理节点」按钮（`?filter=mgmt`）：只显示所有非 Slurm 的服务类节点（登录节点、存储/IO 节点、其他管理节点）
 - 节点详情抽屉与悬停大图的「类型」列会显示 `service` / `master` / `compute`
+
+## VictoriaMetrics 数据源模式（v20）
+
+- 聚合端设置 `PARAMON_VM_URL=http://<victoriametrics-host>:8428` 后进入 VM 模式：**计算节点上不需要任何 agent**，只有管理节点一个 Web 进程每 2 秒向 VictoriaMetrics 发约 18 条 PromQL 查询（`/api/v1/query`，POST form），一次返回全集群指标
+- 节点名解析：新 node_exporter 的序列只有 `instance` 标签，主机名取自 `node_uname_info{nodename}`，按 `instance -> nodename` 映射
+- 指标映射：CPU ALL/SYWA 与每核柱（`rate(node_cpu_seconds_total[1m])`，SYWA = system+iowait）、内存（MemAvailable/MemTotal）、SWAP、磁盘读/写、网络收/发、IB 收/发、内存读/写（`node_vmstat_pgpgin/pgpgout` 页/秒换算 MB/s）、RAPL 功耗、hwmon 温度、load1
+- 在线判断用 `up` + 样本新鲜度（`time() - timestamp(node_boot_time_seconds)`，>120s 视为离线）
+- 作业数/作业列表：聚合端每 3 秒执行一次 `squeue -t RUNNING,COMPLETING` 取全集群作业，按展开后的 nodelist 分发到各节点
+- 单节点页 `/node?node=<名>`：VM 模式下的快照由聚合端按 node 汇总构造；历史曲线来自聚合端内存环形缓冲（每 2s 一点，最多 900 点）
+- 混合模式：VM 里没有的节点（如未装 node_exporter 的存储节点）可以继续用推送 agent，聚合端会用 push_store 的数据补位（`PARAMON_PUSH=http://<monitor-host>:18080`）
+- 未设置 `PARAMON_VM_URL` 时行为不变（推送/拉取/演示模式）

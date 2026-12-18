@@ -19,7 +19,7 @@ import subprocess
 import threading
 import time
 import urllib.request
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, urlencode
 from collections import deque
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
@@ -30,6 +30,8 @@ INTERVAL = 1.0
 HISTORY_LEN = 900  # 15 分钟 @1s
 # 推送模式：节点只采集、每秒把快照 POST 到 PARAMON_PUSH 指向的聚合端，不监听端口
 PUSH_URL = os.environ.get("PARAMON_PUSH", "").strip().rstrip("/")
+# VictoriaMetrics 数据源模式：聚合端向 VM 查询全集群指标，节点上无需 agent
+VM_URL = os.environ.get("PARAMON_VM_URL", "").strip().rstrip("/")
 JOBS_INTERVAL = float(os.environ.get("PARAMON_JOBS_INTERVAL", "2.0"))
 
 CLK_TCK = os.sysconf("SC_CLK_TCK")
@@ -377,6 +379,52 @@ def query_slurm_jobs(host):
             "sched": "slurm",
             "jobid": parts[0], "user": parts[1], "name": parts[2],
             "state": parts[3], "nodes": nodes, "cpus": parts[5],
+            "time_limit": parts[6], "time": parts[7], "start": parts[8],
+        })
+    return jobs
+
+
+def _expand_nodelist(nodelist):
+    """把 Slurm 压缩 nodelist（如 phy[01-08,10],gpu08）展开成主机名列表。"""
+    out = []
+    for part in (nodelist or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        m = re.match(r"^(.*)\[([^\]]+)\]$", part)
+        if not m:
+            out.append(part)
+            continue
+        prefix, ranges = m.group(1), m.group(2)
+        for rg in ranges.split(","):
+            rg = rg.strip()
+            if "-" in rg:
+                a, b = rg.split("-", 1)
+                if a.isdigit() and b.isdigit():
+                    w = len(a)
+                    for i in range(int(a), int(b) + 1):
+                        out.append(prefix + str(i).zfill(w))
+                elif len(a) == 1 and len(b) == 1:
+                    for c in range(ord(a), ord(b) + 1):
+                        out.append(prefix + chr(c))
+            elif rg:
+                out.append(prefix + rg)
+    return out
+
+
+def query_slurm_all_jobs():
+    """一次 squeue 取回全部 RUNNING/COMPLETING 作业（聚合端单进程查询，避免每节点起子进程）。"""
+    sq = "/opt/slurm/current/bin/squeue" if os.path.exists("/opt/slurm/current/bin/squeue") else "squeue"
+    out = _run([sq, "-h", "-o", "%i|%u|%j|%T|%N|%C|%l|%M|%S|%Q", "-t", "RUNNING,COMPLETING"], timeout=8)
+    jobs = []
+    for line in out.splitlines():
+        parts = line.split("|")
+        if len(parts) < 9:
+            continue
+        jobs.append({
+            "sched": "slurm",
+            "jobid": parts[0], "user": parts[1], "name": parts[2],
+            "state": parts[3], "nodes": parts[4], "cpus": parts[5],
             "time_limit": parts[6], "time": parts[7], "start": parts[8],
         })
     return jobs
@@ -960,11 +1008,323 @@ class RealCluster(object):
         return {"ts": time.time(), "cluster": self.cluster_name, "nodes": nodes, "partitions": parts}
 
 
+class VMCluster(object):
+    """VictoriaMetrics 数据源：聚合端单进程按 PromQL 查询全集群，节点上无需任何 agent。"""
+
+    Q = [
+        ("mem", '100*(1 - node_memory_MemAvailable_bytes/node_memory_MemTotal_bytes)'),
+        ("memtotal", 'node_memory_MemTotal_bytes'),
+        ("swap", '100*(1 - node_memory_SwapFree_bytes/node_memory_SwapTotal_bytes)'),
+        ("disk_r", 'sum by(instance)(rate(node_disk_read_bytes_total{device!~"loop.*|dm-.*|md.*|sr.*|ram.*|zram.*|nbd.*"}[1m]))/1048576'),
+        ("disk_w", 'sum by(instance)(rate(node_disk_write_bytes_total{device!~"loop.*|dm-.*|md.*|sr.*|ram.*|zram.*|nbd.*"}[1m]))/1048576'),
+        ("net_r", 'sum by(instance)(rate(node_network_receive_bytes_total{device!~"lo|veth.*|docker.*|br-.*|virbr.*|cali.*|tunl.*|flannel.*|vxlan.*|cni.*"}[1m]))/1048576'),
+        ("net_s", 'sum by(instance)(rate(node_network_transmit_bytes_total{device!~"lo|veth.*|docker.*|br-.*|virbr.*|cali.*|tunl.*|flannel.*|vxlan.*|cni.*"}[1m]))/1048576'),
+        ("ib_r", 'sum by(instance)(rate(node_infiniband_port_data_received_bytes_total[1m]))/1048576'),
+        ("ib_s", 'sum by(instance)(rate(node_infiniband_port_data_transmitted_bytes_total[1m]))/1048576'),
+        ("mem_r", 'sum by(instance)(rate(node_vmstat_pgpgin[1m]))*4/1024'),
+        ("mem_w", 'sum by(instance)(rate(node_vmstat_pgpgout[1m]))*4/1024'),
+        ("power", 'sum by(instance)(rate(node_rapl_package_joules_total[1m]))'),
+        ("temp", 'max by(instance)(node_hwmon_temp_celsius)'),
+        ("load1", 'node_load1'),
+        ("age", 'time() - timestamp(node_boot_time_seconds)'),
+        ("up", 'max by(instance)(up)'),
+    ]
+    CORE_IDLE = 'rate(node_cpu_seconds_total{mode="idle"}[1m])'
+    CORE_SYWA = '(sum by(instance,cpu)(rate(node_cpu_seconds_total{mode="system"}[1m])) + sum by(instance,cpu)(rate(node_cpu_seconds_total{mode="iowait"}[1m])))'
+
+    def __init__(self, endpoints, vm_url, push_store=None, part_store=None):
+        self.endpoints = endpoints
+        self.vm_url = vm_url.rstrip("/")
+        self.push_store = push_store
+        self.part_store = part_store
+        self.nodes = {}
+        self.snaps = {}
+        self.recent = {}
+        self.jobs_map = {}
+        self.jobs_ts = 0.0
+        self.lock = threading.Lock()
+        self.cluster_name = "CLUSTER-" + str(len(endpoints)) + "NODES"
+        self.poll()
+        t = threading.Thread(target=self._loop, daemon=True)
+        t.start()
+
+    def _loop(self):
+        while True:
+            time.sleep(2.0)
+            try:
+                self.poll()
+            except Exception:
+                pass
+
+    def _query(self, expr, _timeout=8):
+        """返回 [(metric_dict, float_value), ...]"""
+        try:
+            body = urlencode({"query": expr}).encode("utf-8")
+            req = urllib.request.Request(self.vm_url + "/api/v1/query", data=body)
+            req.add_header("Accept-Encoding", "gzip")
+            with urllib.request.urlopen(req, timeout=_timeout) as r:
+                raw = r.read()
+                if r.headers.get("Content-Encoding") == "gzip":
+                    raw = gzip.decompress(raw)
+            data = json.loads(raw.decode("utf-8"))
+            out = []
+            for item in data.get("data", {}).get("result", []):
+                try:
+                    v = float(item["value"][1])
+                except Exception:
+                    continue
+                if v != v:  # NaN
+                    continue
+                out.append((item.get("metric") or {}, v))
+            return out
+        except Exception:
+            return []
+
+    def poll(self):
+        res = {}
+        ths = []
+
+        def run_q(key, expr):
+            res[key] = self._query(expr)
+
+        for key, expr in self.Q:
+            t = threading.Thread(target=run_q, args=(key, expr))
+            t.daemon = True
+            t.start()
+            ths.append(t)
+        t1 = threading.Thread(target=run_q, args=("core_idle", self.CORE_IDLE))
+        t2 = threading.Thread(target=run_q, args=("core_sywa", self.CORE_SYWA))
+        t3 = threading.Thread(target=run_q, args=("uname", "node_uname_info"))
+        for t in (t1, t2, t3):
+            t.daemon = True; t.start()
+        ths += [t1, t2, t3]
+        for t in ths:
+            t.join(timeout=12.0)
+
+        # instance -> nodename 映射（新 node_exporter 的 series 只有 instance 标签，主机名在 node_uname_info.nodename 里）
+        inst_map = {}
+        for met, _v in res.get("uname") or []:
+            inst = met.get("instance")
+            nm = met.get("nodename") or met.get("hostname")
+            if inst and nm:
+                inst_map[inst] = nm
+
+        def host_of(met):
+            return inst_map.get(met.get("instance")) or met.get("hostname")
+
+        # 简单指标: node -> value
+        simple = {}
+        for key, _ in self.Q:
+            m = {}
+            for met, v in res.get(key) or []:
+                h = host_of(met)
+                if h:
+                    m[h] = v
+            simple[key] = m
+
+        # 每核指标: node -> {cpu: value}
+        core_idle = {}
+        for met, v in res.get("core_idle") or []:
+            h = host_of(met); c = met.get("cpu")
+            if h is None or c is None:
+                continue
+            core_idle.setdefault(h, {})[c] = v
+        core_sywa = {}
+        for met, v in res.get("core_sywa") or []:
+            h = host_of(met); c = met.get("cpu")
+            if h is None or c is None:
+                continue
+            core_sywa.setdefault(h, {})[c] = v
+
+        # Slurm 作业（每 3s 一次）
+        now = time.time()
+        if now - self.jobs_ts >= 3.0:
+            try:
+                jm = {}
+                for j in query_slurm_all_jobs():
+                    for h in _expand_nodelist(j.get("nodes", "")):
+                        jm.setdefault(h, []).append(j)
+                self.jobs_map = jm
+            except Exception:
+                pass
+            self.jobs_ts = now
+
+        nmap = {}
+        parts = []
+        if self.part_store is not None:
+            with self.part_store["lock"]:
+                nmap = dict(self.part_store.get("node_parts") or {})
+                parts = list(self.part_store.get("all") or [])
+
+        push_data = {}
+        if self.push_store is not None:
+            with self.push_store["lock"]:
+                push_data = dict(self.push_store["data"])
+
+        vm_hosts = set(simple.get("mem") or {}) | set(core_idle)
+        new_nodes = {}
+        new_snaps = {}
+        with self.lock:
+            for name, _ in self.endpoints:
+                if name in vm_hosts:
+                    nd, snap, smp = self._build_vm_node(name, simple, core_idle, core_sywa, nmap, now)
+                    if name in self.jobs_map:
+                        snap["jobs"] = self.jobs_map[name]
+                        nd["jobs"] = len(snap["jobs"])
+                    else:
+                        snap["jobs"] = []
+                        nd["jobs"] = 0
+                    dq = self.recent.get(name)
+                    if dq is None:
+                        dq = deque(maxlen=900)
+                        self.recent[name] = dq
+                    dq.append(smp)
+                    snap["recent"] = list(dq)
+                    snap["history_len"] = len(dq)
+                    nd["hist"] = [round(x.get("cpu_all", 0.0), 1) for x in list(dq)[-20:]]
+                    new_nodes[name] = nd
+                    new_snaps[name] = snap
+                elif name in push_data:
+                    nd = RealCluster._to_node(name, "", push_data[name])
+                    nd["type"] = self._node_type(name, nmap)
+                    nd["partitions"] = nmap.get(name, [])
+                    new_nodes[name] = nd
+                else:
+                    nd = {"name": name, "type": self._node_type(name, nmap), "real": True, "url": "",
+                          "ncores": 0, "cores": [], "core_sywa": [], "cpu": 0.0, "sywa": 0.0,
+                          "mem": 0.0, "swap": 0.0, "disk_r": 0.0, "disk_w": 0.0, "mem_r": 0.0,
+                          "mem_w": 0.0, "net_r": 0.0, "net_s": 0.0, "ib_r": 0.0, "ib_s": 0.0,
+                          "gpu": None, "jobs": 0, "hist": [], "down": 999,
+                          "state": "offline", "partitions": nmap.get(name, []),
+                          "cpu_model": "", "mem_total_gb": 0, "load1": 0, "uptime": 0}
+                    new_nodes[name] = nd
+            self.nodes = new_nodes
+            self.snaps = new_snaps
+        self._last_parts = parts
+
+    def _node_type(self, name, nmap):
+        if nmap:
+            if name in nmap:
+                return "compute"
+            if name == HOST:
+                return "master"
+            return "service"
+        return "compute"
+
+    def _build_vm_node(self, name, simple, core_idle, core_sywa, nmap, now):
+        def val(key, default=0.0):
+            v = (simple.get(key) or {}).get(name)
+            return default if v is None else v
+
+        mem = val("mem"); swap = val("swap")
+        memtotal = val("memtotal")
+        mem_total_gb = round(memtotal / 1073741824.0, 1) if memtotal else 0.0
+        mem_used_gb = round(memtotal * mem / 100.0 / 1073741824.0, 1) if memtotal else 0.0
+        disk_r = round(val("disk_r"), 2); disk_w = round(val("disk_w"), 2)
+        net_r = round(val("net_r"), 2); net_s = round(val("net_s"), 2)
+        ib_r = round(val("ib_r"), 2); ib_s = round(val("ib_s"), 2)
+        mem_r = round(val("mem_r"), 1); mem_w = round(val("mem_w"), 1)
+        pwr_v = (simple.get("power") or {}).get(name)
+        power = round(pwr_v, 1) if pwr_v is not None else None
+        tmp_v = (simple.get("temp") or {}).get(name)
+        temp = round(tmp_v, 1) if tmp_v is not None else None
+        load1 = round(val("load1"), 2)
+        age = val("age", 999.0)
+
+        cid = core_idle.get(name) or {}
+        csy = core_sywa.get(name) or {}
+        core_items = []
+        for c, idle in cid.items():
+            try:
+                ci = int(c)
+            except Exception:
+                continue
+            busy = max(0.0, min(100.0, (1.0 - idle) * 100.0))
+            sy = max(0.0, min(100.0, csy.get(c, 0.0) * 100.0))
+            core_items.append((ci, busy, sy))
+        core_items.sort()
+        cores = [round(x[1], 1) for x in core_items]           # float 列表，下面也转 int 给 wall
+        core_sywa = [round(x[2], 1) for x in core_items]
+        ncores = len(core_items)
+        if ncores:
+            cpu_all = round(sum(cores) / ncores, 1)
+            cpu_sywa = round(sum(core_sywa) / ncores, 1)
+        else:
+            cpu_all = 0.0; cpu_sywa = 0.0
+
+        upv = (simple.get("up") or {}).get(name, 1.0)
+        if upv < 1.0 or age > 120.0:
+            state = "offline"; down = int(age)
+        else:
+            state = "busy" if cpu_all > 90 else "idle"; down = 0
+
+        smp = {
+            "ts": round(now, 2), "host": name,
+            "cpu_all": cpu_all, "cpu_sywa": cpu_sywa,
+            "cpu_eff": None, "cpu_peak_gflops": None, "cpu_model": "",
+            "ncores": ncores,
+            "mem_used": round(mem, 1), "mem_used_gb": mem_used_gb, "mem_total_gb": mem_total_gb,
+            "swap_used": round(swap, 1), "swap_total_gb": 0.0,
+            "mem_read": mem_r, "mem_write": mem_w,
+            "disk_read": disk_r, "disk_write": disk_w, "disk_util": 0.0,
+            "nfs_read": 0.0, "nfs_write": 0.0,
+            "net_recv": net_r, "net_send": net_s,
+            "ib_recv": ib_r, "ib_send": ib_s,
+            "power": power, "temp": temp,
+            "load1": load1, "load5": load1, "load15": load1, "uptime": 0.0,
+        }
+        nd = {
+            "name": name, "type": self._node_type(name, nmap), "real": True, "url": "",
+            "cpu": cpu_all, "sywa": cpu_sywa,
+            "mem": round(mem, 1), "swap": round(swap, 1),
+            "disk_r": disk_r, "disk_w": disk_w,
+            "net_r": net_r, "net_s": net_s, "ib_r": ib_r, "ib_s": ib_s,
+            "mem_r": mem_r, "mem_w": mem_w,
+            "gpu": None, "jobs": 0,
+            "ncores": ncores,
+            "cores": [int(round(c)) for c in cores],
+            "core_sywa": core_sywa,
+            "hist": [], "state": state, "down": down,
+            "cpu_model": "", "mem_total_gb": mem_total_gb,
+            "load1": load1, "uptime": 0, "partitions": nmap.get(name, []),
+        }
+        snap = {
+            "host": name, "limits": LIMITS, "latest": smp,
+            "cores": [{"core": x[0], "all": round(x[1], 1), "sywa": round(x[2], 1), "proc": None}
+                      for x in core_items],
+            "procs": [], "jobs": [], "recent": [], "history_len": 0,
+        }
+        return nd, snap, smp
+
+    def snapshot(self):
+        parts = getattr(self, "_last_parts", [])
+        with self.lock:
+            nodes = [self.nodes[n] for n, _ in self.endpoints if n in self.nodes]
+        return {"ts": time.time(), "cluster": self.cluster_name, "nodes": nodes, "partitions": parts}
+
+    def snapshot_for(self, name):
+        with self.lock:
+            snap = self.snaps.get(name)
+        if snap is not None:
+            return snap
+        if self.push_store is not None:
+            with self.push_store["lock"]:
+                return self.push_store["data"].get(name)
+        return None
+
+    def recent_for(self, name):
+        snap = self.snapshot_for(name)
+        if not snap:
+            return None
+        return snap.get("recent") or []
+
+
 class Handler(BaseHTTPRequestHandler):
     sampler = None
     cluster = None
     real_cluster = None
     push_store = None
+    vm_cluster = None
 
     def _query_name(self):
         try:
@@ -1011,7 +1371,15 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, self.real_cluster.snapshot())
         elif path == "/api/snapshot":
             nm = self._query_name()
-            if nm and self.push_store is not None:
+            if self.vm_cluster is not None:
+                if not nm:
+                    nm = HOST
+                snap = self.vm_cluster.snapshot_for(nm)
+                if snap is None:
+                    self._send(404, {"error": "unknown node " + nm})
+                else:
+                    self._send(200, snap)
+            elif nm and self.push_store is not None:
                 with self.push_store["lock"]:
                     snap = self.push_store["data"].get(nm)
                 if snap is None:
@@ -1022,7 +1390,15 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, self.sampler.snapshot())
         elif path == "/api/history":
             nm = self._query_name()
-            if nm and self.push_store is not None:
+            if self.vm_cluster is not None:
+                if not nm:
+                    nm = HOST
+                samples = self.vm_cluster.recent_for(nm)
+                if samples is None:
+                    self._send(404, {"error": "unknown node " + nm})
+                else:
+                    self._send(200, {"samples": samples, "limits": LIMITS})
+            elif nm and self.push_store is not None:
                 with self.push_store["lock"]:
                     snap = self.push_store["data"].get(nm)
                 if snap is None:
@@ -1128,10 +1504,16 @@ def main():
             endpoints.append((nm, u.strip()))
         part_store = {"lock": threading.Lock(), "node_parts": {}, "all": []}
         PartitionsThread(part_store).start()
-        Handler.real_cluster = RealCluster(endpoints, push_store=push_store, part_store=part_store)
-        # 聚合端自身也作为一个节点推送（经本地 HTTP），这样集群墙里能看到管理节点自身
-        s.start()
-        PushAgent(s, "http://127.0.0.1:%d" % PORT).start()
+        if VM_URL:
+            # VictoriaMetrics 数据源模式：节点无需 agent，聚合端只向 VM 查询
+            Handler.vm_cluster = VMCluster(endpoints, VM_URL, push_store=push_store, part_store=part_store)
+            Handler.real_cluster = Handler.vm_cluster
+            print("openmon vm mode, data source: " + VM_URL, flush=True)
+        else:
+            Handler.real_cluster = RealCluster(endpoints, push_store=push_store, part_store=part_store)
+            # 聚合端自身也作为一个节点推送（经本地 HTTP），这样集群墙里能看到管理节点自身
+            s.start()
+            PushAgent(s, "http://127.0.0.1:%d" % PORT).start()
     else:
         s.start()
     srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
