@@ -878,6 +878,14 @@ class RealCluster(object):
                 if snap and snap.get("latest"):
                     nd = self._to_node(name, url, snap)
                     nd["partitions"] = nmap.get(name, [])
+                    # 不在 Slurm 节点表里的：本机聚合端记为 master，其余（登录/存储/管理）记为 service
+                    if nmap:
+                        if name in nmap:
+                            nd["type"] = "compute"
+                        elif name == HOST:
+                            nd["type"] = "master"
+                        else:
+                            nd["type"] = "service"
                     self.nodes[name] = nd
                 else:
                     if prev is None:
@@ -892,6 +900,13 @@ class RealCluster(object):
                     prev["state"] = "offline"
                     prev["down"] = int(prev.get("down", 0)) + 1
                     prev["partitions"] = nmap.get(name, prev.get("partitions") or [])
+                    if nmap:
+                        if name in nmap:
+                            prev["type"] = "compute"
+                        elif name == HOST:
+                            prev["type"] = "master"
+                        else:
+                            prev["type"] = "service"
                     self.nodes[name] = prev
 
     @staticmethod
